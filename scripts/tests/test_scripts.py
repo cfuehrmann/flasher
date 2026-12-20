@@ -159,6 +159,9 @@ class ReapIntegrationTests(unittest.TestCase):
         run_git(self.repo, "config", "user.email", "test@example.invalid")
         run_git(self.repo, "config", "user.name", "Test")
         (self.repo / "README").write_text("x\n")
+        (self.repo / ".gitignore").write_text(
+            "/target/\n/frontends/leptos/target/\n"
+        )
         run_git(self.repo, "add", ".")
         run_git(self.repo, "commit", "-qm", "init")
         self.now = time.time()
@@ -201,6 +204,45 @@ class ReapIntegrationTests(unittest.TestCase):
         self.assertTrue(victim.exists())
         self.assertTrue(prof.exists())
 
+    def make_linked_stale_worktree(self):
+        """Linked worktree whose clean HEAD is an ancestor of origin/master."""
+        wt = Path(self.tmp.name) / "wt"
+        run_git(self.repo, "worktree", "add", "-q", "-b", "old", str(wt), "HEAD")
+        (self.repo / "README").write_text("y\n")
+        run_git(self.repo, "add", "README")
+        run_git(self.repo, "commit", "-qm", "advance")
+        run_git(self.repo, "update-ref", "refs/remotes/origin/master", "HEAD")
+        target = wt / "target"
+        make_file(target / "debug" / "artifact.bin")
+        return wt, target
+
+    def assert_linked_target_lock_skips(self, lock_rel):
+        wt, target = self.make_linked_stale_worktree()
+        lock = target / lock_rel
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.touch()
+        fd = os.open(str(lock), os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        dry = self.run_reap()
+        self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+        self.assertIn("verdict: ELIGIBLE", dry.stdout)
+
+        result = self.run_reap("--apply")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Cargo/Trunk lock busy or unreadable", result.stderr)
+        self.assertIn(str(target), result.stderr)
+        self.assertTrue(target.exists())
+        self.assertTrue(lock.exists())
+        self.assertTrue(wt.exists())
+
+    def test_linked_target_locked_profile_lock_is_skipped(self):
+        self.assert_linked_target_lock_skips("debug/.cargo-lock")
+
+    def test_linked_target_locked_root_lock_is_skipped(self):
+        self.assert_linked_target_lock_skips(".cargo-lock")
+
     def test_apply_prunes_stale_cache_and_preserves_symlink_target(self):
         _prof, victim = self.make_cache_entry()
         outside = make_file(Path(self.tmp.name) / "outside" / "keep.txt")
@@ -231,6 +273,131 @@ class ReapIntegrationTests(unittest.TestCase):
         self.assertTrue(newest.exists())
         self.assertFalse(middle.exists())
         self.assertTrue((out / "gate-latest.log").is_symlink())
+
+
+class DoctorTests(unittest.TestCase):
+    """Drive scripts/doctor with fake same-path binaries and mise pins."""
+
+    PINS = """\
+aqua:EmbarkStudios/cargo-deny          0.22.3
+aqua:bnjbvr/cargo-machete              0.10.1
+aqua:nextest-rs/nextest/cargo-nextest  0.9.151
+github:sourcefrog/cargo-mutants        27.1.0
+github:trunk-rs/trunk                  0.22.2
+rust                                   1.100.1
+"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.repo = root / "repo"
+        self.bin = root / "bin"
+        self.repo.mkdir()
+        self.bin.mkdir()
+        run_git(self.repo, "init", "-q", "-b", "master")
+        run_git(self.repo, "config", "user.email", "test@example.invalid")
+        run_git(self.repo, "config", "user.name", "Test")
+        (self.repo / "README").write_text("x\n")
+        run_git(self.repo, "add", ".")
+        run_git(self.repo, "commit", "-qm", "init")
+
+        self.write_tool(
+            "mise",
+            """#!/usr/bin/env bash
+set -euo pipefail
+bin_dir=$(cd "$(dirname "$0")" && pwd)
+case "${1:-}" in
+    ls) cat "$bin_dir/pins.txt" ;;
+    which) echo "$bin_dir/${2:?}" ;;
+    *) exit 1 ;;
+esac
+""",
+        )
+        (self.bin / "pins.txt").write_text(self.PINS)
+        self.set_cargo_version("1.100.1")
+        self.write_tool("trunk", "#!/usr/bin/env bash\necho 'trunk 0.22.2 (fake)'\n")
+        self.write_tool(
+            "cargo-nextest",
+            "#!/usr/bin/env bash\necho 'cargo-nextest 0.9.151 (fake)'\n",
+        )
+        self.write_tool(
+            "cargo-machete",
+            "#!/usr/bin/env bash\necho 'cargo-machete 0.10.1 (fake)'\n",
+        )
+        self.write_tool(
+            "cargo-deny",
+            "#!/usr/bin/env bash\necho 'cargo-deny 0.22.3 (fake)'\n",
+        )
+        self.write_tool(
+            "cargo-mutants",
+            "#!/usr/bin/env bash\necho 'cargo-mutants 27.1.0 (fake)'\n",
+        )
+
+    def write_tool(self, name, body):
+        path = self.bin / name
+        path.write_text(body)
+        path.chmod(0o755)
+        return path
+
+    def set_cargo_version(self, version):
+        self.write_tool(
+            "cargo",
+            f"""#!/usr/bin/env bash
+if [[ "${{1:-}}" == "mutants" ]]; then
+    echo "cargo-mutants 27.1.0 (fake)"
+else
+    echo "cargo {version} (fake)"
+fi
+""",
+        )
+
+    def set_cargo_probe_failure(self):
+        self.write_tool(
+            "cargo",
+            """#!/usr/bin/env bash
+if [[ "${1:-}" == "mutants" ]]; then
+    echo "cargo-mutants 27.1.0 (fake)"
+    exit 0
+fi
+exit 1
+""",
+        )
+
+    def run_doctor(self):
+        env = dict(os.environ)
+        env["PATH"] = f"{self.bin}:{env['PATH']}"
+        return subprocess.run(
+            [str(SCRIPTS / "doctor")],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def test_same_path_matching_version_passes(self):
+        result = self.run_doctor()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("doctor: PASS", result.stdout)
+
+    def test_same_path_wrong_version_fails(self):
+        self.set_cargo_version("9.9.9")
+        result = self.run_doctor()
+        combined = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, combined)
+        self.assertIn("cargo:", result.stderr)
+        self.assertIn("9.9.9", result.stderr)
+        self.assertIn("pin '1.100.1'", result.stderr)
+        self.assertIn("doctor: FAIL", result.stderr)
+
+    def test_same_path_failed_version_probe_fails(self):
+        self.set_cargo_probe_failure()
+        result = self.run_doctor()
+        combined = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, combined)
+        self.assertIn("cargo: version probe failed", result.stderr)
+        self.assertIn("pin '1.100.1'", result.stderr)
+        self.assertIn("doctor: FAIL", result.stderr)
 
 
 class E2eThreadsTests(unittest.TestCase):

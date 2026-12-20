@@ -743,11 +743,13 @@ browser e2e (clicking) together — never a backend without its user-facing test
     refuses a dirty tree fatally). <code>mise run gate</code> green (167 root + 54 SSR + 74
     browser e2e); flasher-auth mutants 47/47 caught (0 missed); unprimed adversarial review
     approved (2 minor preflight findings fixed: tar listing capture vs SIGPIPE bypass, ELF arch check).</li>
-    <li><b><span class="badge b-doing">in progress</span> Issue #148 — efficiency audit, Phase 1
+    <li class="done"><b><span class="badge b-done">done</span> Issue #148 — efficiency audit, Phase 1
     (hygiene &amp; speed quick wins):</b> fail-fast gate ordering, duplicate SSR run removed,
     frontend <code>cargo deny</code> clean, prebuilt-server e2e harness, and
-    <code>doctor</code>/<code>reap-targets</code>/<code>mutants-check</code> scripts; sccache and
-    plan/workflow splits stay Phase 2 experiments.</li>
+    <code>doctor</code>/<code>reap-targets</code>/<code>mutants-check</code> scripts
+    (worktree target removal is Cargo/Trunk lock-guarded; <code>doctor</code> enforces
+    pinned versions even for same-path binaries); sccache and plan/workflow splits
+    stay Phase 2 experiments.</li>
     <li><b>Review round 12 deferrals:</b> replace the pre-migration plain-file copy with a
     WAL-consistent SQLite backup, and make screenshot capture wait for async KaTeX; both are
     separate hardening tasks.</li>

@@ -3,12 +3,14 @@
 # mise pins and tool resolution, Chromium, and disk footprint.
 #
 # Tool resolution rule: a tool passes when `command -v` resolves it to the
-# same path `mise which` reports. If a ~/.cargo/bin or ~/.local/bin binary
-# shadows the mise install, it passes only when its --version output carries
-# the pinned version (warn, do not fail); a version mismatch fails. This
-# keeps the rustup-managed rust install on machines where mise's rust pin
-# is a symlink into ~/.cargo/bin from false-failing, while still catching
-# a genuinely stale shadow.
+# same path `mise which` reports AND its --version output carries the exact
+# pinned version. A version probe failure, empty version, or mismatch fails
+# the check even on the same path (catches drift on rustup symlinks or
+# replaced binaries). If a ~/.cargo/bin or ~/.local/bin binary shadows the
+# mise install, it passes with a warning only when its version matches the
+# pin; a mismatch fails. This keeps the rustup-managed rust install on
+# machines where mise's rust pin is a symlink into ~/.cargo/bin from
+# false-failing, while still catching a genuinely stale shadow.
 #
 # Exits 0 when every required tool and Chromium are present (per the rule
 # above); exits 1 otherwise. Never fetches or mutates git state.
@@ -101,8 +103,23 @@ check_tool() {
         note_fail "$tool: mise does not resolve it (command -v: $resolved)"
         return
     fi
+    # Whenever a pin exists, the probed binary must report exactly that
+    # version before any success return (same path, shim, or shadow). Failed
+    # or empty probes never pass as "version unknown".
+    if [[ -z "$extracted" ]]; then
+        note_fail "$tool: version probe failed for $resolved (output '${version:-empty}', pin '${pin:-unknown}')"
+        return
+    fi
+    if [[ -n "$pin" && "$extracted" != "$pin" ]]; then
+        note_fail "$tool: $resolved reports version '${extracted}' (${version}), pin '$pin'"
+        return
+    fi
     if [[ "$resolved" == "$mise_resolved" ]]; then
-        echo "ok: $tool -> $resolved (${version:-version unknown})"
+        if [[ -n "$pin" ]]; then
+            echo "ok: $tool -> $resolved (pinned version $pin)"
+        else
+            echo "ok: $tool -> $resolved ($version)"
+        fi
         return
     fi
     # A mise shim path also counts as mise-resolved (shims dispatch to the

@@ -16,6 +16,9 @@ Safety rules (all enforced before anything is removed):
     is never touched.
   * A linked worktree is eligible only when clean AND (its HEAD is an ancestor
     of `origin/master` OR its HEAD commit is older than `--min-age-days`).
+  * Before removing a linked-worktree target, nonblocking exclusive flocks are
+    held on every existing Cargo/Trunk lock file at the target root and each
+    profile dir; a held/unreadable lock skips the target fail-closed.
   * `--prune-cache` only removes entries inside primary `target/` dirs when no
     Cargo build holds `.cargo-lock` / `.cargo-build-lock` / `.cargo-artifact-lock`:
       - Legacy pre-Cargo-1.100 `deps/`, `.fingerprint/`, and flat
@@ -159,19 +162,32 @@ def has_nested_cargo_1100_layout(profile_dir: Path) -> bool:
     return False
 
 
-@contextlib.contextmanager
-def hold_cargo_locks(target_root: Path, profile_dir: Path):
-    """Acquire non-blocking exclusive flock on any existing Cargo lock files.
+def cargo_lock_paths(target_root: Path, profile_dirs: list[Path]) -> list[Path]:
+    """Existing-candidate lock paths at target root and profile dirs."""
+    paths: list[Path] = []
+    for base in (target_root, *profile_dirs):
+        for name in CARGO_LOCK_NAMES:
+            paths.append(base / name)
+    return paths
 
-    Yields True if all existing locks were acquired (no live Cargo build), or
-    False if any lock is held by another process. Never creates lock files.
+
+@contextlib.contextmanager
+def hold_lock_files(lock_paths: list[Path]):
+    """Acquire non-blocking exclusive flock on any existing regular lock files.
+
+    Yields True if all existing locks were acquired (no live Cargo/Trunk
+    build), or False if any lock is held by another process or cannot be
+    opened/locked. Never creates missing lock files; ignores symlinks and
+    non-regular files.
     """
     fds: list[int] = []
+    seen: set[str] = set()
     try:
-        candidates = [target_root / name for name in CARGO_LOCK_NAMES] + [
-            profile_dir / name for name in CARGO_LOCK_NAMES
-        ]
-        for lock_path in candidates:
+        for lock_path in lock_paths:
+            key = str(lock_path)
+            if key in seen:
+                continue
+            seen.add(key)
             if lock_path.is_symlink() or not lock_path.is_file():
                 continue
             try:
@@ -196,6 +212,52 @@ def hold_cargo_locks(target_root: Path, profile_dir: Path):
                 os.close(fd)
             except OSError:
                 pass
+
+
+@contextlib.contextmanager
+def hold_cargo_locks(target_root: Path, profile_dir: Path):
+    """Lock target root and one profile dir while pruning primary cache."""
+    with hold_lock_files(cargo_lock_paths(target_root, [profile_dir])) as locked:
+        yield locked
+
+
+def discover_lock_dirs(target_root: Path) -> list[Path]:
+    """Profile dirs under `target_root`, plus any normal/triple dir bearing a lock."""
+    dirs = set(find_profile_dirs(target_root))
+    if target_root.is_symlink() or not target_root.is_dir():
+        return sorted(dirs)
+    try:
+        children = sorted(target_root.iterdir())
+    except OSError:
+        return sorted(dirs)
+    for child in children:
+        if child.is_symlink() or not child.is_dir():
+            continue
+        candidates = [child]
+        try:
+            candidates.extend(
+                sub
+                for sub in sorted(child.iterdir())
+                if not sub.is_symlink() and sub.is_dir()
+            )
+        except OSError:
+            pass
+        for candidate in candidates:
+            if any(
+                not (candidate / name).is_symlink()
+                and (candidate / name).is_file()
+                for name in CARGO_LOCK_NAMES
+            ):
+                dirs.add(candidate)
+    return sorted(dirs)
+
+
+@contextlib.contextmanager
+def hold_target_cargo_locks(target_root: Path):
+    """Lock target root and every discovered profile dir before removal."""
+    profiles = discover_lock_dirs(target_root)
+    with hold_lock_files(cargo_lock_paths(target_root, profiles)) as locked:
+        yield locked
 
 
 def audit_primary_cache(
@@ -522,41 +584,56 @@ def main() -> int:
         if target not in expected or target.is_symlink():
             print(f"  skip (failed safety re-check): {target}", file=sys.stderr)
             continue
-        if wt_path.resolve() in (main_path, current_path) or not is_clean(wt_path):
-            print(f"  skip (no longer eligible): {target}", file=sys.stderr)
-            continue
-        head_proc = git("rev-parse", "HEAD", cwd=wt_path)
-        current_head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
-        if not current_head or current_head != recorded_head:
-            print(
-                f"  skip (HEAD changed during run: {recorded_head[:12]} -> "
-                f"{current_head[:12] or '?'}): {target}",
-                file=sys.stderr,
+        with hold_target_cargo_locks(target) as locked_ok:
+            if not locked_ok:
+                print(
+                    f"  skip (Cargo/Trunk lock busy or unreadable): {target}",
+                    file=sys.stderr,
+                )
+                continue
+            if wt_path.resolve() in (main_path, current_path) or not is_clean(wt_path):
+                print(f"  skip (no longer eligible): {target}", file=sys.stderr)
+                continue
+            head_proc = git("rev-parse", "HEAD", cwd=wt_path)
+            current_head = (
+                head_proc.stdout.strip() if head_proc.returncode == 0 else ""
             )
-            continue
-        still_ancestor = (
-            has_origin_main
-            and git(
-                "merge-base", "--is-ancestor", current_head, "origin/master", cwd=wt_path
-            ).returncode
-            == 0
-        )
-        ct_now = commit_time(wt_path, current_head)
-        still_old = (
-            ct_now is not None
-            and (time.time() - ct_now) / 86400 >= args.min_age_days
-        )
-        if not (still_ancestor or still_old):
-            print(f"  skip (no longer stale): {target}", file=sys.stderr)
-            continue
-        try:
-            size = dir_bytes(target)
-            shutil.rmtree(target)
-        except OSError as exc:
-            print(f"  skip (remove failed: {exc}): {target}", file=sys.stderr)
-            continue
-        freed += size
-        print(f"  removed {target} ({human(size)})")
+            if not current_head or current_head != recorded_head:
+                print(
+                    f"  skip (HEAD changed during run: {recorded_head[:12]} -> "
+                    f"{current_head[:12] or '?'}): {target}",
+                    file=sys.stderr,
+                )
+                continue
+            still_ancestor = (
+                has_origin_main
+                and git(
+                    "merge-base",
+                    "--is-ancestor",
+                    current_head,
+                    "origin/master",
+                    cwd=wt_path,
+                ).returncode
+                == 0
+            )
+            ct_now = commit_time(wt_path, current_head)
+            still_old = (
+                ct_now is not None
+                and (time.time() - ct_now) / 86400 >= args.min_age_days
+            )
+            if not (still_ancestor or still_old):
+                print(f"  skip (no longer stale): {target}", file=sys.stderr)
+                continue
+            try:
+                size = dir_bytes(target)
+                shutil.rmtree(target)
+            except OSError as exc:
+                print(
+                    f"  skip (remove failed: {exc}): {target}", file=sys.stderr
+                )
+                continue
+            freed += size
+            print(f"  removed {target} ({human(size)})")
 
     if args.prune_cache and cache_plan:
         # Group by (target_root, profile_dir) so we hold Cargo locks per profile
