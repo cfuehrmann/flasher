@@ -14,3 +14,6 @@ mutants.out.old/
 # Local database (incl. the WAL sidecar files) and its backups
 /flasher.db*
 /backups/
+
+# Python bytecode from scripts/tests unittest runs
+__pycache__/

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Print the browser e2e nextest concurrency to use.
+#
+# Honors FLASHER_E2E_THREADS when set (must be a positive integer); otherwise
+# scales with available CPUs, clamped to [4, 8] (e.g. 4 on 4-6 cores, 5 on 8
+# cores, 8 on 12-16 cores).
+set -euo pipefail
+
+if [[ -n "${FLASHER_E2E_THREADS:-}" ]]; then
+    if [[ ! "${FLASHER_E2E_THREADS}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "e2e-threads: invalid FLASHER_E2E_THREADS=${FLASHER_E2E_THREADS:?} (expected positive integer)" >&2
+        exit 2
+    fi
+    echo "${FLASHER_E2E_THREADS}"
+    exit 0
+fi
+
+cpus=$(nproc 2>/dev/null || echo 4)
+if [[ ! "${cpus}" =~ ^[1-9][0-9]*$ ]]; then
+    cpus=4
+fi
+
+threads=$(( (cpus * 2) / 3 ))
+if (( threads < 4 )); then
+    threads=4
+elif (( threads > 8 )); then
+    threads=8
+fi
+echo "${threads}"

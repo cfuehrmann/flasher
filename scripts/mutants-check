@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Verify every `exclude_re` mutant exclusion still matches a listed mutant.
+
+A pattern that matches nothing is dead: the code it excluded changed or
+disappeared, and the registry entry now lies about a triage outcome nobody
+runs. This check runs `cargo mutants --list --no-config` for both
+registries (root `.cargo/mutants.toml` and the detached leptos workspace's
+`frontends/leptos/.cargo/mutants.toml`), compiles every `exclude_re`
+pattern, and fails if any pattern is an invalid regex or matches zero
+listed mutants.
+
+Matching uses Python `re` search semantics. The registries only use
+constructs shared with the Rust `regex` crate (anchors, `.*`, escaped
+literals, alternation), so a Python match implies a Rust match and vice
+versa for these patterns.
+
+Exit 0 when every pattern in both registries matches at least one mutant;
+exit 1 otherwise. Stdlib only.
+"""
+
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PINNED_RE = re.compile(r":\d+:")
+
+
+def list_mutants(cmd: list[str]) -> list[str]:
+    """Return the mutant lines from `cargo mutants --list`, or raise."""
+    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"`{' '.join(cmd)}` exited {proc.returncode}:\n{proc.stderr.strip()}"
+        )
+    return [line for line in proc.stdout.splitlines() if line.strip()]
+
+
+def check_registry(name: str, patterns: list[str], lines: list[str]) -> bool:
+    """Check one registry's patterns against its mutant lines.
+
+    Returns True when every pattern is a valid regex matching >= 1 line.
+    Invalid and dead (zero-match) patterns are reported by name.
+    """
+    matched = 0
+    pinned = 0
+    dead: list[str] = []
+    invalid: list[tuple[str, str]] = []
+    for pattern in patterns:
+        if PINNED_RE.search(pattern):
+            pinned += 1
+        try:
+            regex = re.compile(pattern)
+        except re.error as exc:
+            invalid.append((pattern, str(exc)))
+            continue
+        hits = sum(1 for line in lines if regex.search(line))
+        if hits >= 1:
+            matched += 1
+        else:
+            dead.append(pattern)
+    print(
+        f"{name}: {len(patterns)} exclude_re pattern(s), "
+        f"{matched} matched, {pinned} line-pinned, {len(lines)} mutants listed"
+    )
+    for pattern, error in invalid:
+        print(f"  INVALID regex in {name}: {pattern!r}: {error}", file=sys.stderr)
+    for pattern in dead:
+        print(f"  DEAD (matches no listed mutant) in {name}: {pattern!r}",
+              file=sys.stderr)
+    return not dead and not invalid
+
+
+def registry_patterns(toml_path: Path) -> tuple[list[str], list[str]]:
+    """Return (exclude_re patterns, exclude_globs) from one mutants.toml."""
+    with toml_path.open("rb") as handle:
+        data = tomllib.load(handle)
+    patterns = [str(p) for p in data.get("exclude_re", [])]
+    globs = [str(g) for g in data.get("exclude_globs", [])]
+    return patterns, globs
+
+
+def main() -> int:
+    registries: list[tuple[str, list[str], list[str]]] = []
+
+    root_patterns, root_globs = registry_patterns(ROOT / ".cargo" / "mutants.toml")
+    root_cmd = ["cargo", "mutants", "--list", "--no-config"]
+    for glob in root_globs:
+        root_cmd += ["--exclude", glob]
+    registries.append(("root (.cargo/mutants.toml)", root_cmd, root_patterns))
+
+    web_toml = ROOT / "frontends" / "leptos" / ".cargo" / "mutants.toml"
+    web_patterns, web_globs = registry_patterns(web_toml)
+    web_cmd = [
+        "cargo", "mutants", "--list", "--no-config",
+        "--manifest-path", "frontends/leptos/Cargo.toml",
+        "--no-default-features", "--features", "ssr",
+    ]
+    for glob in web_globs:
+        web_cmd += ["--exclude", glob]
+    registries.append(("frontends/leptos (.cargo/mutants.toml)", web_cmd, web_patterns))
+
+    ok = True
+    for name, cmd, patterns in registries:
+        try:
+            lines = list_mutants(cmd)
+        except RuntimeError as exc:
+            print(f"{name}: failed to list mutants: {exc}", file=sys.stderr)
+            ok = False
+            continue
+        # check_registry prints the per-registry summary; a registry with
+        # no patterns at all is fine (nothing to go dead).
+        if not check_registry(name, patterns, lines):
+            ok = False
+
+    if ok:
+        print("mutants-check: PASS (every exclude_re pattern matches >= 1 mutant)")
+        return 0
+    print("mutants-check: FAIL (dead or invalid exclude_re pattern(s); see above)",
+          file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -701,10 +701,52 @@ fn visit_files(dir: &Path, visit: &mut impl FnMut(std::time::SystemTime)) -> std
     Ok(())
 }
 
+/// Resolve an explicitly configured prebuilt server binary without building.
+///
+/// A non-empty `configured_bin` wins and fails closed when missing. Otherwise
+/// `skip_build` checks the default debug binary and fails closed when missing.
+/// `Ok(None)` means neither opt-in is set, so the caller may build manually.
+fn resolve_prebuilt_server_bin(
+    root: &Path,
+    configured_bin: Option<&str>,
+    skip_build: bool,
+) -> Result<Option<PathBuf>> {
+    if let Some(raw) = configured_bin.map(str::trim).filter(|raw| !raw.is_empty()) {
+        let configured = Path::new(raw);
+        let bin = if configured.is_absolute() {
+            configured.to_path_buf()
+        } else {
+            root.join(configured)
+        };
+        return if bin.is_file() {
+            Ok(Some(bin))
+        } else {
+            Err(Error::ServerBinaryMissing(bin))
+        };
+    }
+    if skip_build {
+        let bin = root.join("target/debug/flasher");
+        return if bin.is_file() {
+            Ok(Some(bin))
+        } else {
+            Err(Error::ServerBinaryMissing(bin))
+        };
+    }
+    Ok(None)
+}
+
 /// Absolute path of the server binary, (re)building it first. The build
 /// is a no-op when fresh; running it unconditionally closes the
-/// stale-binary hole where tests exercised an old server.
+/// stale-binary hole where tests exercised an old server. A prebuilt
+/// binary configured via `FLASHER_E2E_SERVER_BIN`, or
+/// `FLASHER_E2E_SKIP_SERVER_BUILD=1`, skips the per-test build (the
+/// `e2e` mise task prebuilds once and exports the absolute path).
 fn ensure_server_binary(root: &Path) -> Result<PathBuf> {
+    let configured = std::env::var("FLASHER_E2E_SERVER_BIN").ok();
+    let skip_build = std::env::var("FLASHER_E2E_SKIP_SERVER_BUILD").is_ok_and(|value| value == "1");
+    if let Some(bin) = resolve_prebuilt_server_bin(root, configured.as_deref(), skip_build)? {
+        return Ok(bin);
+    }
     let bin = root.join("target/debug/flasher");
     let status = Command::new("cargo")
         .args(["build", "-p", "flasher-server"])
@@ -815,7 +857,7 @@ fn json_str(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::repo_root;
+    use super::{Error, repo_root, resolve_prebuilt_server_bin};
 
     #[test]
     fn repo_root_finds_mise_toml_and_cargo_toml() -> super::Result<()> {
@@ -824,6 +866,92 @@ mod tests {
             return Err(super::Error::message(format!(
                 "repo_root() resolved {}, which lacks mise.toml + Cargo.toml",
                 root.display()
+            )));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prebuilt_server_bin_accepts_an_existing_configured_path() -> super::Result<()> {
+        let root = tempfile::tempdir()?;
+        let relative = root.path().join("prebuilt/flasher");
+        if let Some(parent) = relative.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&relative, b"binary")?;
+        let got_relative =
+            resolve_prebuilt_server_bin(root.path(), Some(" prebuilt/flasher "), false)?;
+        if got_relative != Some(relative.clone()) {
+            return Err(super::Error::message(format!(
+                "expected {relative:?}, got {got_relative:?}"
+            )));
+        }
+        let abs = relative
+            .to_str()
+            .ok_or_else(|| super::Error::message("non-utf8 path".to_owned()))?;
+        let got_abs = resolve_prebuilt_server_bin(root.path(), Some(abs), false)?;
+        if got_abs != Some(relative.clone()) {
+            return Err(super::Error::message(format!(
+                "expected absolute {abs:?}, got {got_abs:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prebuilt_server_bin_fails_closed_when_the_configured_path_is_missing() -> super::Result<()> {
+        let root = tempfile::tempdir()?;
+        let missing = root.path().join("missing/flasher");
+        match resolve_prebuilt_server_bin(root.path(), Some("missing/flasher"), true) {
+            Err(Error::ServerBinaryMissing(path)) if path == missing => Ok(()),
+            other => Err(super::Error::message(format!(
+                "expected missing binary error for {missing:?}, got {other:?}"
+            ))),
+        }
+    }
+
+    #[test]
+    fn prebuilt_server_bin_skip_build_uses_the_default_debug_binary() -> super::Result<()> {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("target/debug/flasher");
+        match resolve_prebuilt_server_bin(root.path(), None, true) {
+            Err(Error::ServerBinaryMissing(path)) if path == bin => {}
+            other => {
+                return Err(super::Error::message(format!(
+                    "expected missing binary error for {bin:?}, got {other:?}"
+                )));
+            }
+        }
+        if let Some(parent) = bin.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&bin, b"binary")?;
+        let got = resolve_prebuilt_server_bin(root.path(), None, true)?;
+        if got != Some(bin.clone()) {
+            return Err(super::Error::message(format!(
+                "expected {bin:?}, got {got:?}"
+            )));
+        }
+        let got_blank = resolve_prebuilt_server_bin(root.path(), Some("   "), true)?;
+        if got_blank != Some(bin) {
+            return Err(super::Error::message(format!(
+                "expected blank-configured default, got {got_blank:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prebuilt_server_bin_returns_none_when_neither_opt_in_is_set() -> super::Result<()> {
+        let root = tempfile::tempdir()?;
+        let got = resolve_prebuilt_server_bin(root.path(), None, false)?;
+        if got.is_some() {
+            return Err(super::Error::message(format!("expected None, got {got:?}")));
+        }
+        let got_blank = resolve_prebuilt_server_bin(root.path(), Some("  "), false)?;
+        if got_blank.is_some() {
+            return Err(super::Error::message(format!(
+                "expected None for blank, got {got_blank:?}"
             )));
         }
         Ok(())

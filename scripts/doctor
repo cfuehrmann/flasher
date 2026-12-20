@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# Machine health report (read-only): hostname/CPU/RAM/disk, git state,
+# mise pins and tool resolution, Chromium, and disk footprint.
+#
+# Tool resolution rule: a tool passes when `command -v` resolves it to the
+# same path `mise which` reports. If a ~/.cargo/bin or ~/.local/bin binary
+# shadows the mise install, it passes only when its --version output carries
+# the pinned version (warn, do not fail); a version mismatch fails. This
+# keeps the rustup-managed rust install on machines where mise's rust pin
+# is a symlink into ~/.cargo/bin from false-failing, while still catching
+# a genuinely stale shadow.
+#
+# Exits 0 when every required tool and Chromium are present (per the rule
+# above); exits 1 otherwise. Never fetches or mutates git state.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+failures=0
+note_fail() {
+    echo "FAIL: $*" >&2
+    failures=$((failures + 1))
+}
+
+echo "== System =="
+echo "hostname: $(hostname)"
+echo "cpu cores: $(nproc)"
+free -h | awk 'NR == 1 || NR == 2'
+df -h . | awk 'NR == 1 || NR == 2'
+
+echo
+echo "== Git =="
+branch=$(git branch --show-current)
+if [[ -n "$branch" ]]; then
+    echo "branch: $branch"
+else
+    echo "branch: (detached HEAD)"
+fi
+echo "HEAD: $(git rev-parse HEAD)"
+if [[ -n "$(git status --porcelain)" ]]; then
+    echo "tree: dirty"
+    git status --short | head -20 | sed 's/^/  /'
+else
+    echo "tree: clean"
+fi
+if git rev-parse --verify --quiet refs/remotes/origin/master >/dev/null; then
+    counts=$(git rev-list --left-right --count origin/master...HEAD)
+    behind=$(echo "$counts" | awk '{print $1}')
+    ahead=$(echo "$counts" | awk '{print $2}')
+    echo "vs origin/master (local ref, no fetch): ahead $ahead, behind $behind"
+else
+    echo "vs origin/master: no local origin/master ref (skipped; run git fetch yourself)"
+fi
+
+echo
+echo "== Tools (mise pins) =="
+if ! command -v mise >/dev/null 2>&1; then
+    note_fail "mise not on PATH"
+    mise_ls=""
+else
+    mise ls --current 2>/dev/null | sed 's/^/  /' || true
+    mise_ls=$(mise ls --current 2>/dev/null || true)
+fi
+
+# Print the pinned version for a mise tool key suffix (e.g. "cargo-deny").
+pin_for() {
+    printf '%s\n' "$mise_ls" | awk -v key="$1" '
+        { tool = $1; version = $2 }
+        tool == key || tool ~ key"$" { print version; exit }
+    '
+}
+
+tool_version() {
+    case "$1" in
+        cargo) cargo --version 2>/dev/null || true ;;
+        trunk) trunk --version 2>/dev/null || true ;;
+        cargo-nextest) cargo-nextest --version 2>/dev/null | awk 'NR == 1' || true ;;
+        cargo-machete) cargo-machete --version 2>/dev/null || true ;;
+        cargo-deny) cargo-deny --version 2>/dev/null || true ;;
+        cargo-mutants) cargo mutants --version 2>/dev/null || true ;;
+        *) echo "" ;;
+    esac
+}
+
+extract_semver() {
+    printf '%s\n' "$1" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?' | head -n 1 || true
+}
+
+check_tool() {
+    local tool=$1 pin_key=$2
+    local resolved mise_resolved pin version extracted
+    resolved=$(command -v "$tool" 2>/dev/null || true)
+    if [[ -z "$resolved" ]]; then
+        note_fail "$tool: not on PATH"
+        return
+    fi
+    mise_resolved=$(mise which "$tool" 2>/dev/null || true)
+    pin=$(pin_for "$pin_key")
+    version=$(tool_version "$tool")
+    extracted=$(extract_semver "$version")
+    if [[ -z "$mise_resolved" ]]; then
+        note_fail "$tool: mise does not resolve it (command -v: $resolved)"
+        return
+    fi
+    if [[ "$resolved" == "$mise_resolved" ]]; then
+        echo "ok: $tool -> $resolved (${version:-version unknown})"
+        return
+    fi
+    # A mise shim path also counts as mise-resolved (shims dispatch to the
+    # pinned install); verify the extracted version matches the pin exactly.
+    local shim_dir="${MISE_DATA_DIR:-$HOME/.local/share/mise}/shims"
+    if [[ "$resolved" == "$shim_dir"/* ]]; then
+        if [[ -n "$pin" && "$extracted" == "$pin" ]]; then
+            echo "ok: $tool -> $resolved (mise shim, pinned version $pin)"
+        else
+            note_fail "$tool: mise shim $resolved reports '${version:-unknown}', pin '${pin:-unknown}'"
+        fi
+        return
+    fi
+    # Resolved path differs from mise's: a shadow. Only ~/.cargo/bin and
+    # ~/.local/bin shadows are tolerable, and only at the exact pinned version.
+    case "$resolved" in
+        "$HOME"/.cargo/bin/*|"$HOME"/.local/bin/*)
+            if [[ -n "$pin" && "$extracted" == "$pin" ]]; then
+                echo "warn: $tool shadowed by $resolved but at pinned version $pin (${version})"
+            else
+                note_fail "$tool: shadowed by $resolved (version '${version:-unknown}', pin '${pin:-unknown}')"
+            fi
+            ;;
+        *)
+            note_fail "$tool: resolves to $resolved, mise expects $mise_resolved"
+            ;;
+    esac
+}
+
+check_tool cargo rust
+check_tool trunk trunk
+check_tool cargo-nextest cargo-nextest
+check_tool cargo-machete cargo-machete
+check_tool cargo-deny cargo-deny
+check_tool cargo-mutants cargo-mutants
+# sccache is deliberately not required yet (Phase 2 experiment); do not add
+# a check_tool line for it until it is wired into .cargo/config.toml/mise.toml.
+
+echo
+echo "== Python (3.11+ for scripts/mutants-check and scripts/reap-targets) =="
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys, tomllib; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+    echo "ok: $(command -v python3) ($(python3 --version 2>&1), tomllib available)"
+else
+    note_fail "python3 >= 3.11 with stdlib tomllib is required by scripts/mutants-check"
+fi
+
+echo
+echo "== Chromium =="
+if [[ -x /usr/bin/chromium ]]; then
+    echo "ok: /usr/bin/chromium $(/usr/bin/chromium --version 2>/dev/null || echo '(version probe failed)')"
+else
+    note_fail "/usr/bin/chromium missing (e2e harness drives the system browser there)"
+fi
+
+echo
+echo "== Disk footprint =="
+size_of() {
+    if [[ -e "$1" ]]; then
+        du -sh "$1" 2>/dev/null | awk '{print $1}'
+    else
+        echo "absent"
+    fi
+}
+echo "target: $(size_of target)"
+echo "frontends/leptos/target: $(size_of frontends/leptos/target)"
+echo "test-output: $(size_of test-output)"
+for m in mutants.out*; do
+    [[ -e "$m" ]] || continue
+    echo "$m: $(size_of "$m")"
+done
+echo "worktrees:"
+git worktree list --porcelain | awk '/^worktree / {print $2}' | while read -r wt; do
+    t1=$(size_of "$wt/target")
+    t2=$(size_of "$wt/frontends/leptos/target")
+    echo "  $wt target=$t1 frontends/leptos/target=$t2"
+done
+
+echo
+if [[ $failures -eq 0 ]]; then
+    echo "doctor: PASS"
+    exit 0
+fi
+echo "doctor: FAIL ($failures problem(s) above)" >&2
+exit 1

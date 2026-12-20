@@ -1,0 +1,633 @@
+#!/usr/bin/env python3
+"""Audit (dry-run) or reclaim stale linked-worktree targets, gate logs, and stale cache.
+
+Dry-run by default: prints exactly what *would* be removed and changes
+nothing. Pass `--apply` to actually remove eligible entries:
+  * Linked worktree `target/` and `frontends/leptos/target/` when stale.
+  * `--prune-logs` (with `--apply`): gate logs beyond the newest `--max-logs`.
+  * `--prune-cache` (with `--apply`): stale/orphaned subdirectories inside the
+    main checkout's `target/` and `frontends/leptos/target/` older than
+    `--cache-age-days` (default 7) while preserving active warm artifacts.
+
+Safety rules (all enforced before anything is removed):
+  * Whole main-checkout `target/` dirs and the active worktree's target dirs
+    are never removed.
+  * A worktree with uncommitted changes (dirty `git status --porcelain`)
+    is never touched.
+  * A linked worktree is eligible only when clean AND (its HEAD is an ancestor
+    of `origin/master` OR its HEAD commit is older than `--min-age-days`).
+  * `--prune-cache` only removes entries inside primary `target/` dirs when no
+    Cargo build holds `.cargo-lock` / `.cargo-build-lock` / `.cargo-artifact-lock`:
+      - Legacy pre-Cargo-1.100 `deps/`, `.fingerprint/`, and flat
+        `build/<crate>-<16hex>` only when nested Cargo 1.100 `build/<crate>/<16hex>`
+        layout is active and every entry inside is older than `--cache-age-days`.
+      - Stale `incremental/<prefix>-<hash>` sessions older than `--cache-age-days`
+        (always keeping the newest session per crate prefix).
+      - Superseded Cargo 1.100 `build/<crate>/<16hex>` dirs older than
+        `--cache-age-days` AND at least `--cache-age-days` older than that
+        crate's newest hash (preserving every active profile/feature/target
+        hash of the current build generation across idle periods).
+  * Candidate symlinks are never followed or removed; nested symlinks inside a
+    pruned directory are unlinked with their parent without following targets.
+
+Exit 0 on a successful audit/reclaim; nonzero only on usage or git errors.
+Stdlib only.
+"""
+
+import argparse
+import contextlib
+import fcntl
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
+LEGACY_FLAT_RE = re.compile(r"^.+-[0-9a-f]{16}$")
+CARGO_LOCK_NAMES = (
+    ".cargo-lock",
+    ".cargo-build-lock",
+    ".cargo-artifact-lock",
+    ".trunk-lock",
+)
+
+
+def git(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", *args], cwd=cwd or ROOT, capture_output=True, text=True
+    )
+
+
+def human(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
+        value /= 1024
+    return f"{size} B"
+
+
+def tree_stats(path: Path) -> tuple[float, int]:
+    """Return `(max_mtime, total_bytes)` under `path` in one pass; never follows symlinks."""
+    try:
+        st0 = path.lstat()
+    except OSError:
+        return (0.0, 0)
+    best = st0.st_mtime
+    if path.is_symlink() or not path.is_dir():
+        return (best, 0)
+    total = 0
+    stack = [str(path)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if st.st_mtime > best:
+                        best = st.st_mtime
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                    elif entry.is_file(follow_symlinks=False):
+                        total += st.st_size
+        except OSError:
+            continue
+    return (best, total)
+
+
+def dir_bytes(path: Path) -> int:
+    """Total bytes under `path` (0 when absent); never follows symlinks."""
+    if path.is_symlink() or not path.is_dir():
+        return 0
+    return tree_stats(path)[1]
+
+
+def max_mtime(path: Path) -> float:
+    """Newest mtime of `path` and all non-symlink descendants."""
+    return tree_stats(path)[0]
+
+
+def find_profile_dirs(target_root: Path) -> list[Path]:
+    """Locate Cargo profile dirs such as `target/debug` or `target/<triple>/debug`."""
+    if target_root.is_symlink() or not target_root.is_dir():
+        return []
+    found: list[Path] = []
+    for child in sorted(target_root.iterdir()):
+        if child.is_symlink() or not child.is_dir():
+            continue
+        if (
+            (child / "build").is_dir()
+            or (child / "incremental").is_dir()
+            or (child / "deps").is_dir()
+        ):
+            found.append(child)
+        else:
+            for sub in sorted(child.iterdir()):
+                if sub.is_symlink() or not sub.is_dir():
+                    continue
+                if (
+                    (sub / "build").is_dir()
+                    or (sub / "incremental").is_dir()
+                    or (sub / "deps").is_dir()
+                ):
+                    found.append(sub)
+    return found
+
+
+def has_nested_cargo_1100_layout(profile_dir: Path) -> bool:
+    """True when `profile_dir/build` contains Cargo 1.100+ `<crate>/<16hex>` dirs."""
+    build_dir = profile_dir / "build"
+    if build_dir.is_symlink() or not build_dir.is_dir():
+        return False
+    for crate_dir in build_dir.iterdir():
+        if crate_dir.is_symlink() or not crate_dir.is_dir():
+            continue
+        if LEGACY_FLAT_RE.match(crate_dir.name):
+            continue
+        for sub in crate_dir.iterdir():
+            if not sub.is_symlink() and sub.is_dir() and HEX16_RE.match(sub.name):
+                return True
+    return False
+
+
+@contextlib.contextmanager
+def hold_cargo_locks(target_root: Path, profile_dir: Path):
+    """Acquire non-blocking exclusive flock on any existing Cargo lock files.
+
+    Yields True if all existing locks were acquired (no live Cargo build), or
+    False if any lock is held by another process. Never creates lock files.
+    """
+    fds: list[int] = []
+    try:
+        candidates = [target_root / name for name in CARGO_LOCK_NAMES] + [
+            profile_dir / name for name in CARGO_LOCK_NAMES
+        ]
+        for lock_path in candidates:
+            if lock_path.is_symlink() or not lock_path.is_file():
+                continue
+            try:
+                fd = os.open(str(lock_path), os.O_RDONLY)
+            except OSError:
+                yield False
+                return
+            fds.append(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                yield False
+                return
+        yield True
+    finally:
+        for fd in fds:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def audit_primary_cache(
+    target_root: Path, min_age_days: float, now: float
+) -> dict[str, list[tuple[Path, Path, int]]]:
+    """Return prunable `(profile_dir, entry_path, bytes)` grouped by category."""
+    age_secs = min_age_days * 86400.0
+    cutoff = now - age_secs
+    categories: dict[str, list[tuple[Path, Path, int]]] = {
+        "legacy_deps_fingerprint": [],
+        "legacy_flat_build": [],
+        "stale_incremental": [],
+        "superseded_build_hashes": [],
+    }
+    if target_root.is_symlink() or not target_root.is_dir():
+        return categories
+
+    for prof in find_profile_dirs(target_root):
+        nested = has_nested_cargo_1100_layout(prof)
+        if nested:
+            for legacy_name in ("deps", ".fingerprint"):
+                p = prof / legacy_name
+                if p.is_dir() and not p.is_symlink():
+                    mt, sz = tree_stats(p)
+                    if mt <= cutoff:
+                        categories["legacy_deps_fingerprint"].append((prof, p, sz))
+
+        build_dir = prof / "build"
+        if build_dir.is_dir() and not build_dir.is_symlink():
+            for entry in sorted(build_dir.iterdir()):
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                if LEGACY_FLAT_RE.match(entry.name):
+                    if nested:
+                        mt, sz = tree_stats(entry)
+                        if mt <= cutoff:
+                            categories["legacy_flat_build"].append((prof, entry, sz))
+                else:
+                    scored: list[tuple[float, int, Path]] = []
+                    try:
+                        sub_entries = list(entry.iterdir())
+                    except OSError:
+                        continue
+                    for h in sub_entries:
+                        if not h.is_symlink() and h.is_dir() and HEX16_RE.match(h.name):
+                            mt, sz = tree_stats(h)
+                            scored.append((mt, sz, h))
+                    if len(scored) > 1:
+                        scored.sort(key=lambda x: x[0], reverse=True)
+                        newest_mt = scored[0][0]
+                        for mt, sz, h in scored[1:]:
+                            if mt <= cutoff and (newest_mt - mt) >= age_secs:
+                                categories["superseded_build_hashes"].append(
+                                    (prof, h, sz)
+                                )
+
+        inc_dir = prof / "incremental"
+        if inc_dir.is_dir() and not inc_dir.is_symlink():
+            by_prefix: dict[str, list[tuple[float, int, Path]]] = {}
+            for entry in inc_dir.iterdir():
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                prefix = entry.name.rsplit("-", 1)[0]
+                mt, sz = tree_stats(entry)
+                by_prefix.setdefault(prefix, []).append((mt, sz, entry))
+            for group in by_prefix.values():
+                group.sort(key=lambda x: x[0], reverse=True)
+                for mt, sz, entry in group[1:]:
+                    if mt <= cutoff:
+                        categories["stale_incremental"].append((prof, entry, sz))
+
+    return categories
+
+
+def parse_worktrees() -> list[dict]:
+    proc = git("worktree", "list", "--porcelain")
+    if proc.returncode != 0:
+        raise RuntimeError(f"git worktree list failed: {proc.stderr.strip()}")
+    worktrees: list[dict] = []
+    current: dict | None = None
+    for line in proc.stdout.splitlines():
+        if line.startswith("worktree "):
+            current = {"path": Path(line[len("worktree "):])}
+            worktrees.append(current)
+        elif current is not None and line.startswith("HEAD "):
+            current["head"] = line[len("HEAD "):].strip()
+        elif current is not None and line.startswith("branch "):
+            current["branch"] = line[len("branch "):].strip()
+        elif current is not None and line.startswith("detached"):
+            current["branch"] = "(detached)"
+        elif line == "":
+            current = None
+    return worktrees
+
+
+def is_clean(path: Path) -> bool:
+    proc = git("status", "--porcelain", cwd=path)
+    return proc.returncode == 0 and proc.stdout.strip() == ""
+
+
+def commit_time(path: Path, head: str) -> int | None:
+    proc = git("log", "-1", "--format=%ct", head, cwd=path)
+    if proc.returncode != 0:
+        return None
+    try:
+        return int(proc.stdout.strip())
+    except ValueError:
+        return None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="actually remove eligible entries (default: dry-run, removes nothing)",
+    )
+    parser.add_argument(
+        "--max-logs",
+        type=int,
+        default=30,
+        help="gate logs to keep when pruning (default: 30)",
+    )
+    parser.add_argument(
+        "--prune-logs",
+        action="store_true",
+        help="with --apply, remove gate logs beyond --max-logs newest",
+    )
+    parser.add_argument(
+        "--min-age-days",
+        type=float,
+        default=7,
+        help="linked worktree HEAD age that makes it stale (default: 7)",
+    )
+    parser.add_argument(
+        "--prune-cache",
+        action="store_true",
+        help="audit (or with --apply, prune) stale/orphaned entries inside primary target/ dirs",
+    )
+    parser.add_argument(
+        "--cache-age-days",
+        type=float,
+        default=7,
+        help="minimum age in days for stale primary target-cache entries (default: 7)",
+    )
+    args = parser.parse_args()
+    if args.max_logs < 0:
+        parser.error("--max-logs must be >= 0")
+    if args.min_age_days < 0:
+        parser.error("--min-age-days must be >= 0")
+    if args.cache_age_days < 0:
+        parser.error("--cache-age-days must be >= 0")
+
+    mode = "APPLY" if args.apply else "DRY-RUN (nothing will be removed)"
+    print(f"reap-targets: {mode}")
+
+    worktrees = parse_worktrees()
+    if not worktrees:
+        print("no worktrees found", file=sys.stderr)
+        return 1
+    main_path = worktrees[0]["path"].resolve()
+    proc = git("rev-parse", "--show-toplevel")
+    current_path = Path(proc.stdout.strip()).resolve() if proc.returncode == 0 else ROOT
+    has_origin_main = (
+        git("rev-parse", "--verify", "--quiet", "refs/remotes/origin/master").returncode
+        == 0
+    )
+    now = time.time()
+
+    reclaim_targets: list[tuple[Path, Path, str]] = []
+    reclaim_bytes = 0
+
+    print(f"\nworktrees ({len(worktrees)}):")
+    for wt in worktrees:
+        path: Path = wt["path"]
+        resolved = path.resolve()
+        head = wt.get("head", "?")
+        branch = wt.get("branch", "(unknown)")
+        reasons: list[str] = []
+        if resolved == main_path:
+            reasons.append("main checkout (protected)")
+        if resolved == current_path:
+            reasons.append("current worktree (protected)")
+        clean = is_clean(path) if path.is_dir() else False
+        if not clean:
+            reasons.append("dirty or unreadable (protected)")
+        ancestor = False
+        if has_origin_main and path.is_dir():
+            ancestor = (
+                git(
+                    "merge-base", "--is-ancestor", head, "origin/master", cwd=path
+                ).returncode
+                == 0
+            )
+        ct = commit_time(path, head) if path.is_dir() else None
+        age_days = (now - ct) / 86400 if ct is not None else None
+        old_enough = age_days is not None and age_days >= args.min_age_days
+        if not reasons and not (ancestor or old_enough):
+            reasons.append(
+                f"not stale (not ancestor of origin/master, age "
+                f"{age_days:.1f}d < {args.min_age_days}d)"
+                if age_days is not None
+                else "not stale (unknown age, not ancestor of origin/master)"
+            )
+        eligible = not reasons
+
+        targets = [path / "target", path / "frontends/leptos/target"]
+        sizes = [(t, dir_bytes(t)) for t in targets]
+        total = sum(s for _, s in sizes)
+        size_note = ", ".join(
+            f"{t.relative_to(path)}={human(s)}"
+            if s
+            else f"{t.relative_to(path)}=absent"
+            for t, s in sizes
+        )
+        symlinked = [str(t) for t, _ in sizes if t.is_symlink()]
+        verdict = "ELIGIBLE" if eligible else "keep: " + "; ".join(reasons)
+        print(
+            f"  {path} [{branch} {head[:12]}] clean={clean} "
+            f"ancestor-of-origin/master={ancestor} "
+            f"age_days={age_days:.1f}"
+            if age_days is not None
+            else f"  {path} [{branch} {head[:12]}] clean={clean} "
+            f"ancestor-of-origin/master={ancestor} age_days=unknown"
+        )
+        print(f"    targets: {size_note}; total {human(total)}")
+        for link in symlinked:
+            print(f"    note: {link} is a symlink (never followed/removed)")
+        print(f"    verdict: {verdict}")
+
+        if eligible:
+            for target, size in sizes:
+                if size > 0 and not target.is_symlink():
+                    reclaim_targets.append((target, path, head))
+                    reclaim_bytes += size
+
+    # Primary (main checkout) target caches.
+    main_targets = [main_path / "target", main_path / "frontends/leptos/target"]
+    print(
+        "\nprimary checkout targets: "
+        + ", ".join(
+            f"{t.relative_to(main_path)}={human(dir_bytes(t))}" for t in main_targets
+        )
+        + (
+            ""
+            if args.prune_cache
+            else " (preserved; pass --prune-cache to audit stale artifacts)"
+        )
+    )
+
+    cache_plan: list[tuple[Path, Path, Path, str, int]] = []  # (target_root, prof, entry, cat, bytes)
+    cache_reclaim_bytes = 0
+    if args.prune_cache:
+        print(
+            f"\nprimary target cache audit (age >= {args.cache_age_days:g}d, keeping active warm artifacts):"
+        )
+        for target_root in main_targets:
+            total_sz = dir_bytes(target_root)
+            cats = audit_primary_cache(target_root, args.cache_age_days, now)
+            sub_reclaim = sum(sz for items in cats.values() for _, _, sz in items)
+            cache_reclaim_bytes += sub_reclaim
+            print(f"  {target_root.relative_to(main_path)} (total {human(total_sz)}):")
+            for cname, items in cats.items():
+                csz = sum(sz for _, _, sz in items)
+                print(f"    {cname:26s}: {len(items):5d} dir(s) ({human(csz)})")
+                for prof, entry, sz in items:
+                    cache_plan.append((target_root, prof, entry, cname, sz))
+            print(
+                f"    subtotal reclaimable: {human(sub_reclaim)} "
+                f"(kept warm: {human(max(0, total_sz - sub_reclaim))})"
+            )
+
+    # Gate logs: newest --max-logs non-symlink logs are kept.
+    log_dir = ROOT / "test-output"
+    logs: list[Path] = []
+    if log_dir.is_dir():
+        logs = sorted(
+            (
+                p
+                for p in log_dir.glob("gate-*.log")
+                if p.is_file() and not p.is_symlink()
+            ),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    latest_link = log_dir / "gate-latest.log"
+    latest_target = latest_link.resolve() if latest_link.is_symlink() else None
+    prunable = logs[args.max_logs :] if len(logs) > args.max_logs else []
+    if latest_target is not None:
+        prunable = [p for p in prunable if p.resolve() != latest_target]
+    prunable_bytes = sum(p.stat().st_size for p in prunable)
+    print(
+        f"\ngate logs: {len(logs)} non-symlink log(s), keeping newest "
+        f"{min(args.max_logs, len(logs))}, {len(prunable)} beyond the keep "
+        f"limit ({human(prunable_bytes)})"
+        + (
+            ""
+            if args.prune_logs
+            else " (audit only; pass --prune-logs with --apply to remove)"
+        )
+    )
+
+    if not args.apply:
+        print(
+            f"\ndry-run: would reclaim {human(reclaim_bytes)} from "
+            f"{len(reclaim_targets)} stale linked-worktree target dir(s)"
+        )
+        if args.prune_cache and cache_plan:
+            print(
+                f"dry-run: would also reclaim {human(cache_reclaim_bytes)} from "
+                f"{len(cache_plan)} stale primary cache dir(s)"
+            )
+        if args.prune_logs and prunable:
+            print(
+                f"dry-run: would also prune {len(prunable)} gate log(s) "
+                f"({human(prunable_bytes)})"
+            )
+        print("dry-run: no filesystem changes made")
+        return 0
+
+    freed = 0
+    for target, wt_path, recorded_head in reclaim_targets:
+        expected = {wt_path / "target", wt_path / "frontends/leptos/target"}
+        if target not in expected or target.is_symlink():
+            print(f"  skip (failed safety re-check): {target}", file=sys.stderr)
+            continue
+        if wt_path.resolve() in (main_path, current_path) or not is_clean(wt_path):
+            print(f"  skip (no longer eligible): {target}", file=sys.stderr)
+            continue
+        head_proc = git("rev-parse", "HEAD", cwd=wt_path)
+        current_head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+        if not current_head or current_head != recorded_head:
+            print(
+                f"  skip (HEAD changed during run: {recorded_head[:12]} -> "
+                f"{current_head[:12] or '?'}): {target}",
+                file=sys.stderr,
+            )
+            continue
+        still_ancestor = (
+            has_origin_main
+            and git(
+                "merge-base", "--is-ancestor", current_head, "origin/master", cwd=wt_path
+            ).returncode
+            == 0
+        )
+        ct_now = commit_time(wt_path, current_head)
+        still_old = (
+            ct_now is not None
+            and (time.time() - ct_now) / 86400 >= args.min_age_days
+        )
+        if not (still_ancestor or still_old):
+            print(f"  skip (no longer stale): {target}", file=sys.stderr)
+            continue
+        try:
+            size = dir_bytes(target)
+            shutil.rmtree(target)
+        except OSError as exc:
+            print(f"  skip (remove failed: {exc}): {target}", file=sys.stderr)
+            continue
+        freed += size
+        print(f"  removed {target} ({human(size)})")
+
+    if args.prune_cache and cache_plan:
+        # Group by (target_root, profile_dir) so we hold Cargo locks per profile
+        # while deleting, refusing to prune any profile with an active build.
+        by_profile: dict[tuple[Path, Path], list[tuple[Path, str]]] = {}
+        for target_root, prof, entry, cname, _ in cache_plan:
+            by_profile.setdefault((target_root, prof), []).append((entry, cname))
+
+        cache_removed = 0
+        cache_freed = 0
+        for (target_root, prof), entries in by_profile.items():
+            resolved_root = target_root.resolve()
+            with hold_cargo_locks(target_root, prof) as locked_ok:
+                if not locked_ok:
+                    print(
+                        f"  skip profile (Cargo lock busy): {prof}",
+                        file=sys.stderr,
+                    )
+                    continue
+                for entry, _cname in entries:
+                    if entry.is_symlink() or not entry.is_dir():
+                        continue
+                    try:
+                        resolved_entry = entry.resolve()
+                    except OSError:
+                        continue
+                    if not resolved_entry.is_relative_to(resolved_root) or resolved_entry == resolved_root:
+                        print(
+                            f"  skip (outside target root): {entry}",
+                            file=sys.stderr,
+                        )
+                        continue
+                    live_cutoff = time.time() - args.cache_age_days * 86400.0
+                    mt, size = tree_stats(entry)
+                    if mt > live_cutoff:
+                        print(
+                            f"  skip (touched during run): {entry}",
+                            file=sys.stderr,
+                        )
+                        continue
+                    try:
+                        shutil.rmtree(entry)
+                    except OSError as exc:
+                        print(
+                            f"  skip (remove failed: {exc}): {entry}",
+                            file=sys.stderr,
+                        )
+                        continue
+                    cache_removed += 1
+                    cache_freed += size
+                    freed += size
+        print(
+            f"  pruned {cache_removed} stale primary cache dir(s) ({human(cache_freed)})"
+        )
+
+    if args.prune_logs:
+        for log in prunable:
+            if log.is_symlink():
+                continue
+            try:
+                size = log.stat().st_size
+                log.unlink()
+            except OSError as exc:
+                print(f"  skip (remove failed: {exc}): {log}", file=sys.stderr)
+                continue
+            freed += size
+            print(f"  removed {log} ({human(size)})")
+
+    print(f"\napply: freed {human(freed)} total")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

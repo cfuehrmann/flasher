@@ -27,7 +27,12 @@ it literally; the conventions below are battle-tested and non-optional.
 - `frontends/leptos/` — **deliberately detached** cargo workspace (own
   Cargo.toml/lock). Leptos 0.8 CSR wasm, Trunk build. Features:
   `default = ["csr"]`, `ssr` for host-target tests.
-- `deploy/` — systemd unit, Caddyfile, `update.sh`, `DEPLOY.md`.
+- `deploy/` — `build-artifact.sh` (build + ship the artifact; `--check`
+  preflights without uploading, `--ship` refuses a dirty tree),
+  `preflight.sh` (#150: refuses an artifact whose binaries need a soname,
+  ELF arch/ABI or glibc the `hetzner-wg` target lacks — checked over both
+  shipped binaries before shipping), `Caddyfile`, `flasher.service`,
+  `update.sh`, `DEPLOY.md`.
 - `docs/` — `spec.md` (original spec), `plan.html` (living plan — keep it
   current with every phase/feature; low verbosity for done items).
 - The old .NET/React app was deleted in the Phase-7 cleanup. It remains in
@@ -45,14 +50,26 @@ every task; `mise run install-hooks` installs the git hooks once.
 
 - `mise run server` — dev run (trunk build + axum, http://localhost:3000,
   auth-free dev bypass via `FLASHER_USER`).
-- `mise run gate` — THE quality gate: web-gate (trunk build, ssr tests, wasm
-  size budget) + rust-gate (clippy `-D warnings`, nextest, machete, deny)
-  + browser e2e. Must be green before every commit.
-- `mise run e2e` — browser tests only. `mise run screenshots` — capture all
-  screens at desktop+mobile. `mise run lighthouse` — per-page scores.
+- `mise run gate` — THE quality gate: `web-gate && rust-gate && e2e`, output
+  teed to `test-output/gate-<timestamp>.log` with `gate-latest.log` symlinked
+  to it. Must be green before every commit. `web-gate` is fail-fast (wasm
+  clippy, ssr clippy, ssr nextest, trunk build, wasm-size-check); `rust-gate`
+  is fail-fast too (machete root+frontend, deny root+frontend,
+  `scripts/mutants-check`, script unit tests, root clippy `-D warnings`,
+  root nextest — the leptos ssr tests run only in `web-gate`, not duplicated).
+- `mise run e2e` — browser tests only (prebuilds `flasher-server` once and
+  exports `FLASHER_E2E_SERVER_BIN`; thread count from `scripts/e2e-threads`).
+  `mise run screenshots` — capture all screens at desktop+mobile.
+  `mise run lighthouse` — per-page scores.
 - `mise run mutants <crate> [FILE]` — targeted mutation run (one root-workspace
   crate, optionally one file). Requires a clean git tree or
-  `MUTANTS_ALLOW_DIRTY=1`. `mise run mutants-all` — full workspace sweep.
+  `MUTANTS_ALLOW_DIRTY=1`. `mise run mutants-all` — full root-workspace sweep.
+  `mise run mutants-web [FILE]` — the detached leptos workspace (ssr build).
+  `mise run mutants-check` — every `exclude_re` pattern must still match a
+  listed mutant in both registries.
+- `mise run doctor` — read-only machine health check (git, mise pins,
+  Chromium, disk footprint). `mise run reap-targets` — dry-run audit of stale
+  worktree targets / gate logs / target cache (pass `-- --apply` to reclaim).
 - Deploy: push to GitHub, then `deploy/build-artifact.sh --ship` from a
   development machine (build → ship → install → restart → health check; see
   `deploy/DEPLOY.md`). The server stays toolchain-free.
@@ -78,10 +95,12 @@ runs with `mise which <tool>` and `<tool> --version`.
 3. Passkey ceremonies are e2e-tested with a CDP virtual authenticator.
 4. Snapshot testing: `insta` (importer golden tests, migration dumps).
    SSR host-target tests in the leptos crate (`cargo nextest run
-   --no-default-features --features ssr`) for markup/route logic.
+   --manifest-path frontends/leptos/Cargo.toml --no-default-features --features ssr`)
+   for markup/route logic.
 5. **Mutation testing** (cargo-mutants): after writing tests, run
-   `mise run mutants <crate>` (or the leptos manifest-path variant for
-   frontend logic); `mise run mutants-all` for a full workspace sweep. The
+   `mise run mutants <crate>` for root-workspace code, `mise run mutants-web`
+   for the detached leptos workspace, and `mise run mutants-all` for a full
+   root-workspace sweep. The
    point is multi-fold, not just a coverage number:
    - *Test completeness*: line coverage says code ran; a killed mutant
      says a test would notice it breaking.
@@ -106,8 +125,10 @@ runs with `mise which <tool>` and `<tool> --version`.
 After each feature/phase, launch a fresh review agent with **zero inherited
 conversation context**. Use the active coding harness's equivalent of a
 fresh, non-inheriting session; do not pass the current thread or the top
-agent's conversation to it. (For Codex's subagent tool this means
-`fork_context: false`; other tools may use different names or mechanisms.)
+agent's conversation to it. (In T3 Code this is `delegate_task`, which starts
+the child with only its task text and no parent history.) Route economically:
+a capable but cheaper model handles mechanical/small review slices, and the
+strongest model is reserved for the full unprimed review and hard findings.
 Give the reviewer ONLY `docs/spec.md` + `docs/plan.html` and pointers to the
 code — no implementation narrative, no list of known deviations, no hints,
 and no description of the top agent's reasoning or expectations. The
@@ -116,8 +137,11 @@ code.
 
 The review must include a **behavioral test**: actually drive the app in a
 browser (scratch tests via the e2e harness allowed; tree left unchanged) and
-judge UX and latency, not just code. Triage findings: fix real ones, record
-deferrals in `docs/plan.html`.
+judge UX and latency, not just code. Triage findings severity-first: fix every
+valid blocker/major in one batch, defer minors explicitly (recorded in
+`docs/plan.html`), allow at most one focused re-check when public behavior or
+invariants changed, and cap fix rounds at 2 — do not iterate indefinitely on
+minors.
 
 ## Workflow for a feature prompt
 
@@ -153,13 +177,14 @@ deferrals in `docs/plan.html`.
   only while zero passkeys exist. `FLASHER_USER` (auth-free dev bypass)
   must never be set in production.
 - SQLite migration policy: the embedded `0005_current_schema_baseline.sql`
-  is the current schema baseline. The one-time squash accepts only a complete
-  pre-squash `0001`–`0004` history whose schema is already current, then
-  records baseline `0005` and removes the old history rows. Older or unknown
-  histories fail loudly; future schema changes append migrations after 0005.
-  Before a squash or schema release, verify production and the checked-in
-  development database are on the current schema. Do not edit the baseline
-  after release.
+  is the schema baseline (`0006_target_scoped_drafts.sql` already appends
+  after it). The one-time squash accepts only a complete pre-squash
+  `0001`–`0004` history whose schema is already current, then records
+  baseline `0005` and removes the old history rows. Older or unknown
+  histories fail loudly; future schema changes append migrations after 0006.
+  Before a squash or schema release, verify production (and any local
+  development database — `flasher.db` is gitignored and untracked) is on the
+  current schema. Do not edit the baseline after release.
 
 ## Don'ts
 
