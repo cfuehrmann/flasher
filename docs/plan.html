@@ -733,11 +733,16 @@ browser e2e (clicking) together — never a backend without its user-facing test
     <code>Cargo.lock</code> advisory/yanked patch bumps. Full <code>mise run gate</code>
     green on Book6 and fresh desktop/yoga clones (166 root + 54 SSR + 74 browser e2e,
     0 calls to <code>just</code>); unprimed adversarial review approved with 0 findings.</li>
-    <li><b>Issue #146 — OpenSSL-free webauthn + deploy preflight:</b> <span class="badge b-doing">in progress</span>
-    webauthn-rs 0.6 (pure-Rust crypto-glue, no system OpenSSL) so shipped binaries no longer
-    link the build host's libssl/libcrypto sonames; new <code>deploy/preflight.sh</code> checks
-    every NEEDED soname + glibc of both binaries against the server before shipping
-    (<code>--check</code> exercises the guard without uploading; <code>--ship</code> refuses a dirty tree).</li>
+    <li class="done"><b><span class="badge b-done">done</span> Issue #146 — drop OpenSSL via webauthn-rs 0.6 &amp; soname preflight (2026-12-20):</b>
+    upgraded webauthn-rs 0.5.5 → 0.6.3 (pure-Rust crypto-glue, no system OpenSSL); zero OpenSSL in
+    shipped binaries (<code>readelf -d</code> shows only libgcc_s/libm/libc/ld-linux), with a
+    0.5.5→0.6.3 passkey compatibility fixture + cross-version ceremony verified. New
+    <code>deploy/preflight.sh</code> checks every NEEDED soname, ELF arch/ABI (objdump file
+    format + host ABI-tagged ldconfig) and glibc of both binaries against the server before
+    shipping (<code>--check</code> exercises the guard without uploading; <code>--ship</code>
+    refuses a dirty tree fatally). <code>mise run gate</code> green (167 root + 54 SSR + 74
+    browser e2e); flasher-auth mutants 47/47 caught (0 missed); unprimed adversarial review
+    approved (2 minor preflight findings fixed: tar listing capture vs SIGPIPE bypass, ELF arch check).</li>
     <li><b>Review round 12 deferrals:</b> replace the pre-migration plain-file copy with a
     WAL-consistent SQLite backup, and make screenshot capture wait for async KaTeX; both are
     separate hardening tasks.</li>

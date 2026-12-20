@@ -17,6 +17,9 @@
 #   2. the newest GLIBC_* symbol version the binaries need is not newer
 #      than the target's glibc, which catches a newer toolchain on the
 #      build machine.
+#   3. the binaries' ELF file format matches the target architecture
+#      (objdump -f), and the target sonames are filtered by the host's
+#      ABI tag so a wrong-arch library cannot satisfy the soname check.
 #
 # Usage:
 #   deploy/preflight.sh <flasher-artifact.tar.gz> [--host HOST]
@@ -34,7 +37,7 @@ host=${FLASHER_HOST:-hetzner-wg}
 artifact=
 
 usage() {
-    sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -58,7 +61,8 @@ if ! command -v objdump >/dev/null 2>&1; then
     echo "ERROR: objdump (binutils) is needed to read the binaries' NEEDED lists." >&2
     exit 2
 fi
-if tar -tzf "$artifact" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
+entries=$(tar -tzf "$artifact")
+if grep -Eq '(^/|(^|/)\.\.(/|$))' <<<"$entries"; then
     echo "ERROR: unsafe path in $artifact" >&2
     exit 2
 fi
@@ -90,14 +94,31 @@ if [[ -z $rev ]]; then
     exit 2
 fi
 
-# Ask the target for its glibc version and every library soname it can load, in
-# one round trip. A heredoc keeps the remote script free of nested quoting.
+# Ask the target for its glibc version, architecture and every library soname
+# it can load for that architecture, in one round trip. A heredoc keeps the
+# remote script free of nested quoting. The ldconfig entries are filtered by
+# the host's ABI tag (x86_64 -> x86-64, aarch64 -> AArch64) so a wrong-arch
+# library in a multiarch cache cannot satisfy the soname check; ld-linux
+# sonames encode their architecture in the name, so they always match.
 if ! report=$(ssh "${SSH_OPTS[@]}" "$host" bash -s <<'REMOTE'
 glibc=$(ldd --version | head -1 | sed -n 's/.* \([0-9][0-9.]*\)$/\1/p')
 printf 'glibc %s\n' "$glibc"
-ldconfig -p 2>/dev/null | sed -n 's/.*=> //p' | while IFS= read -r path; do
-    printf 'lib %s\n' "${path##*/}"
-done
+arch=$(uname -m)
+printf 'arch %s\n' "$arch"
+case "$arch" in
+    x86_64) abi='x86-64' ;;
+    aarch64|arm64) abi='AArch64' ;;
+    *) abi='' ;;
+esac
+ldconfig -p 2>/dev/null | awk -v abi="$abi" '
+    /=>/ {
+        soname = $1
+        if (abi == "") { print "lib " soname; next }
+        if (soname ~ /^ld-linux-.*\.so\./) { print "lib " soname; next }
+        if (index($0, "," abi ")") || index($0, "(" abi ")") || index($0, "," abi ",") || index($0, "(" abi ",")) { print "lib " soname; next }
+        if (index($0, "(") == 0) { print "lib " soname }
+    }
+'
 REMOTE
 ); then
     echo "ERROR: cannot query $host (ssh failed); refusing to ship unverified." >&2
@@ -105,11 +126,30 @@ REMOTE
 fi
 
 target_glibc=$(printf '%s\n' "$report" | sed -n 's/^glibc //p' | head -1)
+target_arch=$(printf '%s\n' "$report" | sed -n 's/^arch //p' | head -1)
 target_libs=$(printf '%s\n' "$report" | sed -n 's/^lib //p')
-if [[ -z $target_glibc || -z $target_libs ]]; then
+if [[ -z $target_glibc || -z $target_arch || -z $target_libs ]]; then
     echo "ERROR: could not read glibc/libraries from $host; refusing to ship unverified." >&2
     exit 1
 fi
+
+case "$target_arch" in
+    x86_64) expected_elf='elf64-x86-64' ;;
+    aarch64|arm64) expected_elf='elf64-littleaarch64' ;;
+    *) expected_elf='' ;;
+esac
+if [[ -z $expected_elf ]]; then
+    echo "ERROR: unknown target architecture '$target_arch' on $host; refusing to ship unverified." >&2
+    exit 1
+fi
+for bin in "${binaries[@]}"; do
+    elf_format=$(objdump -f "$bin" | sed -n 's/.*file format //p')
+    if [[ $elf_format != "$expected_elf" ]]; then
+        echo "ERROR: ${bin#"$work"/} is '$elf_format' but $host ($target_arch) needs '$expected_elf'." >&2
+        echo "       Build for the target architecture, or wait for CI-built artifacts (issue #143)." >&2
+        exit 1
+    fi
+done
 
 needed=
 for bin in "${binaries[@]}"; do
@@ -136,6 +176,7 @@ if [[ -n $need_glibc ]] && [[ $need_glibc != "$(printf '%s\n%s\n' "$need_glibc" 
 fi
 
 echo "preflight: artifact ${rev:-unknown}${tree:+ (tree $tree)} -> $host" >&2
+echo "preflight: arch $target_arch (ELF $expected_elf)" >&2
 echo "preflight: glibc needed ${need_glibc:-unknown}, target $target_glibc" >&2
 echo "preflight: $(wc -l <<<"$needed") needed sonames, ${#missing[@]} missing" >&2
 
