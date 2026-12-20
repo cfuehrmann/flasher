@@ -254,9 +254,9 @@ use webauthn_rs::prelude::{WebauthnBuilder, WebauthnError};
 
 // Re-exported so `flasher-server` never needs its own webauthn-rs dep.
 pub use webauthn_rs::prelude::{
-    AuthenticationResult, Base64UrlSafeData, CreationChallengeResponse, CredentialID,
-    DiscoverableAuthentication, DiscoverableKey, Passkey, PasskeyRegistration, PublicKeyCredential,
-    RegisterPublicKeyCredential, RequestChallengeResponse, Uuid,
+    AuthenticationResult, CreationChallengeResponse, CredentialID, DiscoverableAuthentication,
+    Passkey, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
+    RequestChallengeResponse, Uuid,
 };
 
 /// How long a ceremony challenge stays valid.
@@ -491,10 +491,11 @@ impl Auth {
         let ChallengeState::Authentication(state) = state else {
             return Err(Error::CeremonyKind);
         };
-        let keys = [DiscoverableKey::from(passkey)];
+        // v2 (0.6) takes the single identified credential instead of an
+        // allowed-credentials list; `&Passkey` implements `CredentialRef`.
         Ok(self
             .webauthn
-            .finish_discoverable_authentication(reg, state, &keys)?)
+            .finish_discoverable_authentication_v2(reg, state, passkey)?)
     }
 
     /// Inserts a challenge under a fresh random id, evicting expired
@@ -575,8 +576,9 @@ pub fn base64url_string(bytes: &[u8]) -> String {
 
 /// Base64url (RFC 4648 §5) without padding — the encoding of the
 /// `passkeys.credential_id` column and of every binary field in the
-/// `WebAuthn` JSON contract. Identical to what `Base64UrlSafeData`
-/// serializes to, spelled out here to avoid a base64 dependency.
+/// `WebAuthn` JSON contract. Spelled out here to avoid a base64
+/// dependency in production code; matches the `base64` crate's unpadded
+/// URL-safe profile, which is what webauthn-rs serializes with.
 fn base64url(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);

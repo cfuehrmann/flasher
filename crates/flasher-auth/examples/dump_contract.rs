@@ -8,7 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let auth = flasher_auth::Auth::new("localhost", "http://localhost:3000", "flasher")?;
     let handle = flasher_auth::Auth::user_handle_for(1);
     let origin = Url::parse("http://localhost:3000")?;
-    let mut token = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut token = SoftPasskey::new(true);
 
     let (ccr, reg_ceremony) = auth.start_registration(handle, "kakimena", &[])?;
     println!("=== register/start response ===");

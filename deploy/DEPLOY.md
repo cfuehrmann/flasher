@@ -168,10 +168,32 @@ deploy/build-artifact.sh --ship        # build here, scp, install, restart, veri
 Deploying needs the server's sudo password once (`--ship` opens an interactive
 session for that step), because the updater installs root-owned binaries.
 
-`deploy/build-artifact.sh` refuses to ship when the binaries need a glibc newer
-than the server's (development machines run 2.44, the server 2.39; flasher needs
-2.34). Without `--ship` it only produces `/tmp/flasher-artifact-<rev>.tar.gz` and
-prints the manual scp/ssh pair. The server-side entry point is
+`deploy/build-artifact.sh` runs `deploy/preflight.sh` against the real server
+before shipping — and with `--check` it builds and preflights without
+uploading anything, so the guard itself can be exercised locally:
+
+```sh
+deploy/build-artifact.sh --check   # build + preflight against hetzner-wg, no upload
+deploy/preflight.sh /tmp/flasher-artifact-<rev>.tar.gz   # preflight an existing artifact
+```
+
+Preflight checks **both axes** over both shipped binaries (`bin/flasher` and
+`bin/flasher-migrate`): every `NEEDED` soname must resolve on the server
+(`ldconfig -p`), and the newest `GLIBC_*` symbol version needed must not
+exceed the server's glibc (development machines run 2.44, the server 2.39;
+flasher needs 2.34). The soname axis is what catches an OpenSSL 4 build host
+(`libssl.so.4`/`libcrypto.so.4` on an OpenSSL 3 server, issue #146) — a
+glibc-only check passes such an artifact and it then fails to start.
+Current builds avoid that dependency entirely: `webauthn-rs` 0.6 uses
+pure-Rust `crypto-glue` instead of system OpenSSL (see `crates/flasher-auth`),
+so shipped binaries need no `libssl`/`libcrypto` at all; preflight still
+guards against any future build-host library drift. `--ship` also refuses a
+dirty working tree (exit 1 before building): the artifact's `MANIFEST`
+records `rev=` plus `tree=dirty`, and a shipped binary must be described
+exactly by its revision. Plain builds and `--check` allow a dirty tree with
+a warning and `tree=dirty` in the `MANIFEST`. Without `--ship` or `--check`
+the build only produces `/tmp/flasher-artifact-<rev>.tar.gz` and prints the
+manual scp/ssh pair. The server-side entry point is
 `sudo /opt/flasher/update.sh --artifact <file>`.
 
 The updater still supports a source build in place (`sudo /opt/flasher/update.sh`
