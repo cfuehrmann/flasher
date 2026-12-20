@@ -724,13 +724,15 @@ browser e2e (clicking) together — never a backend without its user-facing test
     <code>index.html</code> uses project-relative asset hrefs (dist output unchanged, and the
     server's pinned trunk 0.21.14 accepts the same form). Bundle 5402 KiB (budget 5700).
     Full gate green (165 rust + 74 browser e2e).</li>
-    <li><b><span class="badge b-doing">in progress</span> Issue #144 — mise toolchain pinning:</b>
-    migrated the task runner from <code>just</code> to <code>mise</code>
-    (<code>mise.toml</code> + <code>mise.lock</code>, 15 tasks): pinned Rust 1.100.1
-    (+ wasm target, clippy, rustfmt), Trunk 0.22.2, nextest, machete, deny and
-    cargo-mutants. <code>mise run gate</code> (web + rust + browser e2e) stays the
-    quality gate; the pre-commit hook and the e2e <code>repo_root()</code> sentinel
-    now key off <code>mise.toml</code>.</li>
+    <li class="done"><b><span class="badge b-done">done</span> Issue #144 — mise toolchain pinning (2026-12-20):</b>
+    migrated the task runner from <code>justfile</code> to <code>mise.toml</code> +
+    <code>mise.lock</code> (<code>[tool_config] locked = true</code>, 15 tasks): pinned
+    Rust 1.100.1 (+ wasm32 target, clippy, rustfmt), Trunk 0.22.2, nextest, machete,
+    deny and cargo-mutants. Updated the e2e <code>repo_root()</code> sentinel/errors,
+    <code>scripts/pre-commit</code> and docs, plus the Rust 1.100 clippy fix and root
+    <code>Cargo.lock</code> advisory/yanked patch bumps. Full <code>mise run gate</code>
+    green on Book6 and fresh desktop/yoga clones (166 root + 54 SSR + 74 browser e2e,
+    0 calls to <code>just</code>); unprimed adversarial review approved with 0 findings.</li>
     <li><b>Review round 12 deferrals:</b> replace the pre-migration plain-file copy with a
     WAL-consistent SQLite backup, and make screenshot capture wait for async KaTeX; both are
     separate hardening tasks.</li>
