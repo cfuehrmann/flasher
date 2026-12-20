@@ -6,18 +6,28 @@ behind a reverse proxy; live at https://flasher.carstenfuehrmann.org.
 
 ## Getting started
 
-Prerequisites: a Rust toolchain with the `wasm32-unknown-unknown` target,
-plus `trunk` and `wasm-bindgen-cli` (`cargo install trunk wasm-bindgen-cli`).
+Prerequisites (Linux x86-64): Git, `mise`, and a C compiler/linker (for
+native deps like the bundled SQLite). Chromium at `/usr/bin/chromium`
+is needed for the browser tests; `python3` and `pnpm` only for the
+on-demand `mise run lighthouse` audit. The toolchain itself (Rust +
+`wasm32-unknown-unknown` target, Trunk, nextest, machete, deny,
+cargo-mutants) is pinned by `mise.toml` + `mise.lock`; `[tool_config]
+locked` keeps project tools on the lockfile while your personal mise
+config still applies.
 
 ```sh
-just server     # builds the frontend, serves everything on http://localhost:3000
+mise install            # once per machine: install the pinned toolchain
+mise run install-hooks  # once: install the git pre-commit hook
+mise run server         # builds the frontend, serves everything on http://localhost:3000
 ```
 
 Development runs in an auth-free single-user bypass (`FLASHER_USER`,
 default `dev`); passkey auth activates when that variable is unset.
-Useful commands: `just gate` (full quality gate), `just e2e` (browser
-tests), `just lighthouse`, `just mutants <crate>`. Deployment:
-`deploy/DEPLOY.md`; updates on the server are `sudo /opt/flasher/update.sh`.
+Useful commands: `mise run gate` (full quality gate), `mise run e2e`
+(browser tests), `mise run lighthouse`, `mise run mutants <crate>`;
+`mise tasks` lists every task. Deployment: see `deploy/DEPLOY.md` —
+builds run on a development machine (`deploy/build-artifact.sh --ship`);
+the server itself stays toolchain-free.
 
 ## History & approach
 

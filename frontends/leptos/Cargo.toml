@@ -97,7 +97,7 @@ flasher-types = { path = "../../crates/flasher-types" }
 flasher-core = { path = "../../crates/flasher-core" }
 
 # Strip symbols in dev builds: Trunk only runs wasm-opt on release builds,
-# so the debug bundle (what `just wasm-size-check` measures) is the raw
+# so the debug bundle (what `mise run wasm-size-check` measures) is the raw
 # wasm-bindgen output — and leptos view-code monomorphization inflates its
 # name section to several times the actual code size (groom pushed it past
 # the 5700 KiB budget: 5.5 MiB names vs 1.25 MiB code). The browser only

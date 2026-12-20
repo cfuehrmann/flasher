@@ -146,7 +146,7 @@
   <p><b>Today:</b> two stacks (.NET 10 + Vite/React), no single start command, no shared types
   across the API (hand-written TS type guards in <code>frontend/src/Api.ts</code>), .NET required on the host.</p>
   <p><b>Remedy:</b> one Rust workspace. Shared types crate is the single contract authority for
-  API payloads (the Omega "contract authority" pattern). One <code>just</code> command builds and runs
+  API payloads (the Omega "contract authority" pattern). One <code>mise run</code> command builds and runs
   everything; deployment is one static binary + one SQLite file.</p>
 </div>
 
@@ -197,8 +197,8 @@
   <tr><td>Markdown/math</td><td><b>pulldown-cmark</b> → ammonia → KaTeX</td><td>Rust-side render + sanitize (GFM tables + math, bare-URL autolink pre-pass); KaTeX vendored (0.16.47) and lazy-injected — measured Lighthouse win over index.html linking. Replaces the react-markdown/remark/rehype stack.</td></tr>
   <tr><td>Browser e2e</td><td><b>chromiumoxide</b> (CDP, headless Chrome)</td><td>Omega's harness: ephemeral ports, TempDir data, per-test browser profile, parallel-safe. CDP virtual authenticators make real passkey e2e possible.</td></tr>
   <tr><td>Snapshots</td><td><b>insta</b> (json/yaml + redactions)</td><td>Replaces Verify.Http; same "fewer hand-written assertions" benefit you already like.</td></tr>
-  <tr><td>Mutation testing</td><td><b>cargo-mutants</b></td><td>Omega's setup ports directly: targeted justfile recipes, <code>--cap-lints=true</code>, <code>--in-place</code>, clean-tree guard, systemd memory cap.</td></tr>
-  <tr><td>Task runner</td><td><b>just</b></td><td>Single entry point for build/test/run/gate/mutants.</td></tr>
+  <tr><td>Mutation testing</td><td><b>cargo-mutants</b></td><td>Omega's setup ports directly: targeted mise tasks, <code>--cap-lints=true</code>, <code>--in-place</code>, clean-tree guard, systemd memory cap.</td></tr>
+  <tr><td>Task runner</td><td><b>mise</b></td><td><code>mise.toml</code> + <code>mise.lock</code> — pinned toolchain and single entry point for build/test/run/gate/mutants.</td></tr>
 </table>
 
 <h3 id="open">Open decisions <span class="badge b-open">needs your call</span></h3>
@@ -206,7 +206,7 @@
   <div class="card">
     <h3>D1 — Repo strategy</h3>
     <p><b>Recommendation: same repo.</b> New code grows in <code>crates/</code>, <code>frontends/</code>,
-    root <code>Cargo.toml</code>/<code>justfile</code>; old <code>backend/</code> + <code>frontend/</code> stay untouched
+    root <code>Cargo.toml</code>/<code>mise.toml</code>; old <code>backend/</code> + <code>frontend/</code> stay untouched
     until cutover, then get deleted in one commit. History and docs stay in one place; no cross-repo coordination.</p>
     <p class="why">Alternative: parallel repo (cleaner slate, but splits history and doubles housekeeping).</p>
   </div>
@@ -237,7 +237,7 @@
 <h3 id="layout">Repo layout (after rewrite, old code removed)</h3>
 <pre><code>flasher/
 ├── Cargo.toml                 # workspace, [lints], shared deps
-├── justfile                   # build / test / run / gate / mutants
+├── mise.toml + mise.lock      # pinned toolchain; build / test / run / gate / mutants tasks
 ├── crates/
 │   ├── flasher-types/         # CONTRACT AUTHORITY: API + domain types (serde)
 │   ├── flasher-store/         # SQLite impl (sqlx), embedded migrations
@@ -317,7 +317,7 @@ backend-first.</p>
   <tr><td>Store &amp; migration</td><td>Real SQLite in TempDir; golden import test (fixture → snapshot of DB contents; re-run → idempotent)</td><td>insta</td></tr>
   <tr><td>Frontend SSR snapshots</td><td>Host-target render snapshots via the ssr feature flip (Omega pattern) — fast markup feedback</td><td>insta yaml</td></tr>
   <tr><td>Web API</td><td>No dedicated behavior tests (internal surface). Covered transitively by browser e2e; smoke-level checks only (health). <b>Sanctioned exception (round 4):</b> auth security negative paths (session/ceremony/ownership/token rejections) get handler-level tests — attackers care about exactly those lines.</td><td>—</td></tr>
-  <tr><td>Mutation</td><td>Periodic full sweeps + targeted recipes after writing tests; survivors = test gaps, documented in <code>.cargo/mutants.toml</code> or killed</td><td>cargo-mutants, justfile recipes, systemd memory cap</td></tr>
+  <tr><td>Mutation</td><td>Periodic full sweeps + targeted recipes after writing tests; survivors = test gaps, documented in <code>.cargo/mutants.toml</code> or killed</td><td>cargo-mutants, mise tasks, systemd memory cap</td></tr>
 </table>
 
 <h2 id="gates">6. Quality gates (token-cost control)</h2>
@@ -376,17 +376,17 @@ bootstrap token is treated as unset; the 244-bit entropy doc is now actually cor
 flasher-store 89 caught/0 missed, flasher-server 107 caught/0 missed.</div>
 <p>Quality gates cost time; needless bugfixes burn tokens. The gate runs before every commit and is cheap enough to never skip:</p>
 <ul>
-  <li><b>Pre-commit hook as the whole CI</b> (Omega pattern, no GitHub Actions needed): fast paths by staged-file type — docs-only skips, rust-only runs <code>just rust-gate</code>, frontend changes add the leptos build + snapshots, full gate adds browser e2e. Auto-<code>cargo fmt</code> + restage.</li>
-  <li><b>Rust gate:</b> <code>cargo clippy --all-targets -- -D warnings</code> (workspace lints: clippy all+pedantic, <code>unsafe_code = forbid</code>, unwrap/expect/panic = warn) → nextest (with cargo-test fallback) → <code>cargo machete</code> (unused deps) → <code>cargo deny check</code> (advisories, licenses, duplicate versions).</li>
+  <li><b>Pre-commit hook as the whole CI</b> (Omega pattern, no GitHub Actions needed): fast paths by staged-file type — docs-only skips, rust-only runs <code>mise run rust-gate</code>, frontend changes add the leptos build + snapshots, full gate adds browser e2e. Auto-<code>cargo fmt</code> + restage.</li>
+  <li><b>Rust gate:</b> <code>cargo clippy --all-targets -- -D warnings</code> (workspace lints: clippy all+pedantic, <code>unsafe_code = forbid</code>, unwrap/expect/panic = warn) → nextest → <code>cargo machete</code> (unused deps) → <code>cargo deny check</code> (advisories, licenses, duplicate versions).</li>
   <li><b>Frontend gate:</b> trunk build + host-target snapshot tests + wasm size budget check (fail if the bundle grows beyond a set threshold — keeps pulldown-cmark-style discipline).</li>
   <li><b>Dependency hygiene:</b> exact pins + justification comments for wasm-ABI-sensitive crates; <code>default-features = false</code> as the default; renovate/dependabot not needed initially — <code>cargo deny</code> surfaces advisories on each gate run.</li>
-  <li><b>Mutation testing stays periodic</b> (not per-commit — it's slow by nature), run manually via <code>just mutants-*</code> recipes, like Omega.</li>
+  <li><b>Mutation testing stays periodic</b> (not per-commit — it's slow by nature), run manually via <code>mise run mutants</code> / <code>mise run mutants-all</code> tasks, like Omega.</li>
 </ul>
 
 <h2 id="cv">7. Computer-vision verification loop</h2>
 <p>Omega's chromiumoxide harness is extended with one capability: <b>screenshot capture</b>.</p>
 <ul>
-  <li><code>just screenshots</code>: boots server + headless Chrome, walks the key screens (login, quiz prompt, quiz solution, edit, groom, passkey settings) at desktop + mobile widths, writes PNGs to <code>test-output/screenshots/</code>.</li>
+  <li><code>mise run screenshots</code>: boots server + headless Chrome, walks the key screens (login, quiz prompt, quiz solution, edit, groom, passkey settings) at desktop + mobile widths, writes PNGs to <code>test-output/screenshots/</code>.</li>
   <li><b>Workflow rule for UX work:</b> after any UI change, the agent regenerates screenshots and reads them (multimodal) before reporting back — catching layout breakage, contrast issues, overflow, and "dated look" regressions without human round-trips.</li>
   <li>Optional later: committed baseline screenshots for pixel-diffing. Start without it (flaky by nature); add only if manual CV review proves insufficient.</li>
 </ul>
@@ -724,6 +724,15 @@ browser e2e (clicking) together — never a backend without its user-facing test
     <code>index.html</code> uses project-relative asset hrefs (dist output unchanged, and the
     server's pinned trunk 0.21.14 accepts the same form). Bundle 5402 KiB (budget 5700).
     Full gate green (165 rust + 74 browser e2e).</li>
+    <li class="done"><b><span class="badge b-done">done</span> Issue #144 — mise toolchain pinning (2026-12-20):</b>
+    migrated the task runner from <code>justfile</code> to <code>mise.toml</code> +
+    <code>mise.lock</code> (<code>[tool_config] locked = true</code>, 15 tasks): pinned
+    Rust 1.100.1 (+ wasm32 target, clippy, rustfmt), Trunk 0.22.2, nextest, machete,
+    deny and cargo-mutants. Updated the e2e <code>repo_root()</code> sentinel/errors,
+    <code>scripts/pre-commit</code> and docs, plus the Rust 1.100 clippy fix and root
+    <code>Cargo.lock</code> advisory/yanked patch bumps. Full <code>mise run gate</code>
+    green on Book6 and fresh desktop/yoga clones (166 root + 54 SSR + 74 browser e2e,
+    0 calls to <code>just</code>); unprimed adversarial review approved with 0 findings.</li>
     <li><b>Review round 12 deferrals:</b> replace the pre-migration plain-file copy with a
     WAL-consistent SQLite backup, and make screenshot capture wait for async KaTeX; both are
     separate hardening tasks.</li>
@@ -757,7 +766,7 @@ visual design ideas. It's Next.js — the stack is explicitly not adopted, only 
   <li class="done"><b>Early pass (2026-07-27): 100 / 100 / 100 / 100</b> (perf/a11y/best-practices/SEO).
   LCP 20.5s → 1.8s. Changes: release wasm via wasm-opt (3.8 MB → 222 KB, 86 KB brotli),
   CompressionLayer, immutable caching for hashed assets, static loading skeleton, contrast fixes,
-  meta/robots.txt/llms.txt. Measure on demand with <code>just lighthouse</code>.</li>
+  meta/robots.txt/llms.txt. Measure on demand with <code>mise run lighthouse</code>.</li>
   <li>Re-check after each UI-heavy phase.</li>
 </ul>
 

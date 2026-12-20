@@ -46,13 +46,13 @@
 //!
 //! Tests in `tests/*.rs` are individually marked `#[ignore = "browser"]`
 //! so the workspace `cargo test` / `cargo nextest run` (run by
-//! `just rust-gate`) compiles them but never launches a browser. The full
-//! `just gate` runs them via `just e2e` at the end. Run the suite
-//! manually with:
+//! `mise run rust-gate`) compiles them but never launches a browser. The
+//! full `mise run gate` runs them via `mise run e2e` at the end. Run the
+//! suite manually with:
 //!
 //! ```sh
-//! just e2e          # all browser tests via nextest --run-ignored ignored-only
-//! just screenshots  # only the 02_screenshots capture test
+//! mise run e2e          # all browser tests via nextest --run-ignored ignored-only
+//! mise run screenshots  # only the 02_screenshots capture test
 //! ```
 //!
 //! # Parallel safety
@@ -107,17 +107,17 @@ pub const E2E_USER: &str = "e2e";
 #[derive(Debug, Error)]
 pub enum Error {
     /// The Leptos bundle has not been built. Tests refuse to invoke
-    /// trunk themselves; the message points at `just build`.
+    /// trunk themselves; the message points at `mise run build`.
     #[error(
-        "frontend bundle not found at {0}; build it first with `just build` \
+        "frontend bundle not found at {0}; build it first with `mise run build` \
          (tests never run trunk themselves)"
     )]
     DistMissing(PathBuf),
     /// Sources under `frontends/leptos` are newer than the bundle, so
     /// the tests would exercise a stale frontend. Tests refuse to invoke
-    /// trunk themselves; the message points at `just build`.
+    /// trunk themselves; the message points at `mise run build`.
     #[error(
-        "frontend bundle at {0} is stale (sources are newer); rebuild it with `just build` \
+        "frontend bundle at {0} is stale (sources are newer); rebuild it with `mise run build` \
          (tests never run trunk themselves)"
     )]
     DistStale(PathBuf),
@@ -135,9 +135,9 @@ pub enum Error {
         /// Deadline that elapsed.
         timeout: Duration,
     },
-    /// No directory containing both `justfile` and `Cargo.toml` was
+    /// No directory containing both `mise.toml` and `Cargo.toml` was
     /// found walking up from `CARGO_MANIFEST_DIR`.
-    #[error("no repo root (justfile + Cargo.toml) found above {0}")]
+    #[error("no repo root (mise.toml + Cargo.toml) found above {0}")]
     RepoRootNotFound(PathBuf),
     /// A `wait_for_text` deadline elapsed.
     #[error(
@@ -634,11 +634,11 @@ impl chromiumoxide::Command for RawCdpCommand {
 }
 
 /// Walk up from `CARGO_MANIFEST_DIR` to the directory that holds both
-/// `justfile` and `Cargo.toml` — the repo root.
+/// `mise.toml` and `Cargo.toml` — the repo root.
 fn repo_root() -> Result<PathBuf> {
     let start = Path::new(env!("CARGO_MANIFEST_DIR"));
     for dir in start.ancestors() {
-        if dir.join("justfile").is_file() && dir.join("Cargo.toml").is_file() {
+        if dir.join("mise.toml").is_file() && dir.join("Cargo.toml").is_file() {
             return Ok(dir.to_path_buf());
         }
     }
@@ -647,7 +647,7 @@ fn repo_root() -> Result<PathBuf> {
 
 /// The Leptos bundle the server hosts. Tests never build it themselves
 /// — a missing or stale bundle is a setup error pointing at
-/// `just build`.
+/// `mise run build`.
 fn dist_dir(root: &Path) -> Result<PathBuf> {
     let dist = root.join("frontends/leptos/dist");
     let index = dist.join("index.html");
@@ -811,4 +811,21 @@ async fn launch_browser() -> Result<(Browser, JoinHandle<()>, TempDir)> {
 /// Quote a Rust `&str` as a JS-safe string literal.
 fn json_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::repo_root;
+
+    #[test]
+    fn repo_root_finds_mise_toml_and_cargo_toml() -> super::Result<()> {
+        let root = repo_root()?;
+        if !root.join("mise.toml").is_file() || !root.join("Cargo.toml").is_file() {
+            return Err(super::Error::message(format!(
+                "repo_root() resolved {}, which lacks mise.toml + Cargo.toml",
+                root.display()
+            )));
+        }
+        Ok(())
+    }
 }

@@ -41,16 +41,25 @@ git clone https://github.com/cfuehrmann/flasher.git /opt/flasher/src
 The server does **not** build. It has no Rust/Trunk toolchain by design: builds
 run on a development machine and only the artifact travels.
 
-On the development machine (versions must match the frontend pins):
+On the development machine, the toolchain is pinned by `mise.toml` +
+`mise.lock` (Rust + `wasm32-unknown-unknown` target, Trunk, nextest,
+machete, deny, cargo-mutants). Trunk 0.22 auto-downloads the
+`wasm-bindgen-cli` matching `frontends/leptos/Cargo.lock`, so no
+separate install is needed.
 
 ```sh
-rustup target add wasm32-unknown-unknown
-cargo install --locked --version 0.21.14 trunk
-cargo install --locked --version 0.2.129 wasm-bindgen-cli
+mise install   # once per machine; [tool_config] locked keeps project tools on the lockfile
 
 # build, ship, install, restart, health-check — one command
 deploy/build-artifact.sh --ship
 ```
+
+If `mise` is not activated in the current shell, run
+`mise exec -- deploy/build-artifact.sh --ship` instead.
+
+`deploy/build-artifact.sh --ship` builds with the mise-pinned toolchain
+on the development machine; the server remains toolchain-free and only
+receives the artifact.
 
 On the server, once: install `deploy/update.sh` as `/opt/flasher/update.sh`, then
 provision the service user and state directory:
