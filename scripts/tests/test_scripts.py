@@ -281,6 +281,7 @@ class DoctorTests(unittest.TestCase):
     PINS = """\
 aqua:EmbarkStudios/cargo-deny          0.22.3
 aqua:bnjbvr/cargo-machete              0.10.1
+aqua:mozilla/sccache                   0.14.0
 aqua:nextest-rs/nextest/cargo-nextest  0.9.151
 github:sourcefrog/cargo-mutants        27.1.0
 github:trunk-rs/trunk                  0.22.2
@@ -332,6 +333,10 @@ esac
         self.write_tool(
             "cargo-mutants",
             "#!/usr/bin/env bash\necho 'cargo-mutants 27.1.0 (fake)'\n",
+        )
+        self.write_tool(
+            "sccache",
+            "#!/usr/bin/env bash\necho 'sccache 0.14.0 (fake)'\n",
         )
 
     def write_tool(self, name, body):
@@ -397,6 +402,19 @@ exit 1
         self.assertNotEqual(result.returncode, 0, combined)
         self.assertIn("cargo: version probe failed", result.stderr)
         self.assertIn("pin '1.100.1'", result.stderr)
+        self.assertIn("doctor: FAIL", result.stderr)
+
+    def test_sccache_same_path_wrong_version_fails(self):
+        self.write_tool(
+            "sccache",
+            "#!/usr/bin/env bash\necho 'sccache 9.9.9 (fake)'\n",
+        )
+        result = self.run_doctor()
+        combined = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, combined)
+        self.assertIn("sccache:", result.stderr)
+        self.assertIn("9.9.9", result.stderr)
+        self.assertIn("pin '0.14.0'", result.stderr)
         self.assertIn("doctor: FAIL", result.stderr)
 
     def test_same_path_nonzero_probe_with_matching_version_fails(self):

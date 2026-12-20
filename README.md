@@ -11,9 +11,11 @@ native deps like the bundled SQLite). Chromium at `/usr/bin/chromium`
 is needed for the browser tests; `python3` and `pnpm` only for the
 on-demand `mise run lighthouse` audit. The toolchain itself (Rust +
 `wasm32-unknown-unknown` target, Trunk, nextest, machete, deny,
-cargo-mutants) is pinned by `mise.toml` + `mise.lock`; `[tool_config]
-locked` keeps project tools on the lockfile while your personal mise
-config still applies.
+cargo-mutants, sccache) is pinned by `mise.toml` + `mise.lock`;
+`[tool_config] locked` keeps project tools on the lockfile while your
+personal mise config still applies. `RUSTC_WRAPPER=sccache` lives only
+in `mise.toml` (dev-only), not `.cargo/config.toml`, so fallback
+`deploy/update.sh` source builds do not require it.
 
 ```sh
 mise install            # once per machine: install the pinned toolchain

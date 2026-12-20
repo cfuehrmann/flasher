@@ -80,6 +80,7 @@ tool_version() {
         cargo-machete) out=$(cargo-machete --version 2>&1) || rc=$? ;;
         cargo-deny) out=$(cargo-deny --version 2>&1) || rc=$? ;;
         cargo-mutants) out=$(cargo mutants --version 2>&1) || rc=$? ;;
+        sccache) out=$(sccache --version 2>&1) || rc=$? ;;
         *) out="" ;;
     esac
     printf '%s' "$out"
@@ -165,8 +166,7 @@ check_tool cargo-nextest cargo-nextest
 check_tool cargo-machete cargo-machete
 check_tool cargo-deny cargo-deny
 check_tool cargo-mutants cargo-mutants
-# sccache is deliberately not required yet (Phase 2 experiment); do not add
-# a check_tool line for it until it is wired into .cargo/config.toml/mise.toml.
+check_tool sccache sccache
 
 echo
 echo "== Python (3.11+ for scripts/mutants-check and scripts/reap-targets) =="

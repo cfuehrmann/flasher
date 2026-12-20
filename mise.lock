@@ -24,6 +24,17 @@ checksum_source = "mise-versions"
 url = "https://github.com/bnjbvr/cargo-machete/releases/download/v0.10.1/cargo-machete-v0.10.1-x86_64-unknown-linux-musl.tar.gz"
 url_api = "https://api.github.com/repos/bnjbvr/cargo-machete/releases/assets/752025688"
 
+[[tools."aqua:mozilla/sccache"]]
+version = "0.14.0"
+backend = "aqua:mozilla/sccache"
+specifiers = ["0.14.0"]
+
+[tools."aqua:mozilla/sccache"."platforms.linux-x64"]
+checksum = "sha256:8424b38cda4ecce616a1557d81328f3d7c96503a171eab79942fad618b42af44"
+checksum_source = "mise-versions"
+url = "https://github.com/mozilla/sccache/releases/download/v0.14.0/sccache-v0.14.0-x86_64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/mozilla/sccache/releases/assets/353136108"
+
 [[tools."aqua:nextest-rs/nextest/cargo-nextest"]]
 version = "0.9.151"
 backend = "aqua:nextest-rs/nextest/cargo-nextest"

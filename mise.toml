@@ -28,6 +28,13 @@ rust = { version = "1.100.1", profile = "minimal", components = ["clippy", "rust
 "aqua:bnjbvr/cargo-machete" = "0.10.1"
 "aqua:EmbarkStudios/cargo-deny" = "0.22.3"
 "github:sourcefrog/cargo-mutants" = "27.1.0"
+"aqua:mozilla/sccache" = "0.14.0"
+
+[env]
+# Share compiled third-party crates across linked worktrees lock-free.
+# Deliberately in mise.toml only, never .cargo/config.toml: deploy/update.sh
+# must stay safe on hosts without mise/sccache.
+RUSTC_WRAPPER = "sccache"
 
 [tasks.server]
 description = "Build the leptos bundle and serve it (http://localhost:3000)"
