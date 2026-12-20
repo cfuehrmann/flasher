@@ -399,6 +399,26 @@ exit 1
         self.assertIn("pin '1.100.1'", result.stderr)
         self.assertIn("doctor: FAIL", result.stderr)
 
+    def test_same_path_nonzero_probe_with_matching_version_fails(self):
+        self.write_tool(
+            "cargo",
+            """#!/usr/bin/env bash
+if [[ "${1:-}" == "mutants" ]]; then
+    echo "cargo-mutants 27.1.0 (fake)"
+    exit 0
+fi
+echo "cargo 1.100.1 (fake)"
+exit 1
+""",
+        )
+        result = self.run_doctor()
+        combined = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, combined)
+        self.assertIn("cargo: version probe failed", result.stderr)
+        self.assertIn("exit 1", result.stderr)
+        self.assertIn("pin '1.100.1'", result.stderr)
+        self.assertIn("doctor: FAIL", result.stderr)
+
 
 class E2eThreadsTests(unittest.TestCase):
     def run_threads(self, threads_env=None, cpus=None):

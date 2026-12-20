@@ -72,15 +72,18 @@ pin_for() {
 }
 
 tool_version() {
+    local rc=0 out=""
     case "$1" in
-        cargo) cargo --version 2>/dev/null || true ;;
-        trunk) trunk --version 2>/dev/null || true ;;
-        cargo-nextest) cargo-nextest --version 2>/dev/null | awk 'NR == 1' || true ;;
-        cargo-machete) cargo-machete --version 2>/dev/null || true ;;
-        cargo-deny) cargo-deny --version 2>/dev/null || true ;;
-        cargo-mutants) cargo mutants --version 2>/dev/null || true ;;
-        *) echo "" ;;
+        cargo) out=$(cargo --version 2>&1) || rc=$? ;;
+        trunk) out=$(trunk --version 2>&1) || rc=$? ;;
+        cargo-nextest) out=$(cargo-nextest --version 2>&1 | awk 'NR == 1') || rc=$? ;;
+        cargo-machete) out=$(cargo-machete --version 2>&1) || rc=$? ;;
+        cargo-deny) out=$(cargo-deny --version 2>&1) || rc=$? ;;
+        cargo-mutants) out=$(cargo mutants --version 2>&1) || rc=$? ;;
+        *) out="" ;;
     esac
+    printf '%s' "$out"
+    return "$rc"
 }
 
 extract_semver() {
@@ -89,7 +92,7 @@ extract_semver() {
 
 check_tool() {
     local tool=$1 pin_key=$2
-    local resolved mise_resolved pin version extracted
+    local resolved mise_resolved pin version version_rc=0 extracted
     resolved=$(command -v "$tool" 2>/dev/null || true)
     if [[ -z "$resolved" ]]; then
         note_fail "$tool: not on PATH"
@@ -97,10 +100,17 @@ check_tool() {
     fi
     mise_resolved=$(mise which "$tool" 2>/dev/null || true)
     pin=$(pin_for "$pin_key")
-    version=$(tool_version "$tool")
+    version=$(tool_version "$tool") || version_rc=$?
     extracted=$(extract_semver "$version")
     if [[ -z "$mise_resolved" ]]; then
         note_fail "$tool: mise does not resolve it (command -v: $resolved)"
+        return
+    fi
+    # A non-zero exit status fails even if the output carried a valid
+    # version string, across every resolution branch (same path, shim,
+    # shadow).
+    if [[ $version_rc -ne 0 ]]; then
+        note_fail "$tool: version probe failed for $resolved (exit $version_rc, output '${version:-empty}', pin '${pin:-unknown}')"
         return
     fi
     # Whenever a pin exists, the probed binary must report exactly that
