@@ -1,0 +1,260 @@
+# Toolchain and task entry point for this repo (issue #144). Run
+# `mise install` once per machine (it installs the pins below plus
+# `mise.lock`'s checksums), then `mise run <task>` — `mise tasks` lists
+# them. `[tool_config] locked` makes mise refuse a project tool that is
+# not in `mise.lock` (personal `~/.config/mise/config.toml` tools keep
+# working). After changing `[tools]` or a pin, re-run
+# `mise lock -p linux-x64`.
+#
+# Task bodies are rendered by Tera before bash runs them, so inline scripts
+# must avoid Tera template syntax (double-brace, percent-brace or hash-brace
+# sequences; bash's array-length expansion emits the last one).
+#
+# Non-mise system prerequisites: Git, a C compiler/linker (for native deps
+# like the bundled SQLite), Chromium at /usr/bin/chromium for browser tests,
+# plus python3 and pnpm for the on-demand `lighthouse` task. Node/pnpm are
+# deliberately not pinned here (this repo stays Node-free; `lighthouse`
+# uses your personal mise/system pnpm).
+
+[tool_config]
+locked = true
+
+[tools]
+# Rust comes with the wasm target the frontend builds against. `minimal`
+# skips the preinstalled docs, so clippy and rustfmt are requested explicitly.
+rust = { version = "1.100.1", profile = "minimal", components = ["clippy", "rustfmt"], targets = ["wasm32-unknown-unknown"] }
+"github:trunk-rs/trunk" = "0.22.2"
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.151"
+"aqua:bnjbvr/cargo-machete" = "0.10.1"
+"aqua:EmbarkStudios/cargo-deny" = "0.22.3"
+"github:sourcefrog/cargo-mutants" = "27.1.0"
+
+[tasks.server]
+description = "Build the leptos bundle and serve it (http://localhost:3000)"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+(cd frontends/leptos && env -u NO_COLOR trunk build)
+echo "Serving at http://localhost:${FLASHER_PORT:-3000}"
+cargo run -p flasher-server
+'''
+
+[tasks.build]
+description = "Debug build: leptos bundle + full Rust workspace"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+(cd frontends/leptos && env -u NO_COLOR trunk build)
+cargo build --workspace
+'''
+
+[tasks.build-release]
+description = "Release build: leptos bundle + full Rust workspace"
+run = '''
+(cd frontends/leptos && env -u NO_COLOR trunk build --release)
+cargo build --release --workspace
+'''
+
+# Static checks + tests for the root workspace, plus the leptos host-target
+# ssr test. `rust-gate` stays Chrome-free.
+[tasks.rust-gate]
+description = "Root workspace checks plus the leptos host-target ssr test"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo clippy --workspace --all-targets -- -D warnings
+cargo nextest run --workspace
+# Unused-dependency check. The leptos frontend is a detached cargo workspace,
+# so it needs its own machete run in a subshell.
+cargo machete
+if [[ -d frontends/leptos ]]; then
+    (cd frontends/leptos && cargo machete)
+else
+    echo "frontends/leptos not present yet, skipping machete there"
+fi
+cargo deny check
+cargo nextest run --manifest-path frontends/leptos/Cargo.toml --no-default-features --features ssr
+'''
+
+# Leptos bundle build plus its host-target ssr test, clippy on both
+# frontend build targets (ssr host + csr wasm) and the wasm size budget.
+[tasks.web-gate]
+description = "Leptos bundle build, ssr tests, wasm clippy, size budget"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+(cd frontends/leptos && env -u NO_COLOR trunk build)
+mise run wasm-size-check
+cargo nextest run --manifest-path frontends/leptos/Cargo.toml --no-default-features --features ssr
+cargo clippy --manifest-path frontends/leptos/Cargo.toml --no-default-features --features ssr --all-targets -- -D warnings
+cargo clippy --manifest-path frontends/leptos/Cargo.toml --all-targets --target wasm32-unknown-unknown -- -D warnings
+'''
+
+[tasks.wasm-size-check]
+description = "Fail if the largest wasm bundle exceeds the size budget"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+# Budget: ~1.5x the current largest bundle (3785 KiB, debug trunk
+# build measured 2026-07-27), rounded up.
+budget_kb=5700
+largest=$(ls -S frontends/leptos/dist/*.wasm | head -1)
+size_kb=$(( ($(stat -c%s "$largest") + 1023) / 1024 ))
+echo "largest wasm bundle: $largest ($size_kb KiB, budget $budget_kb KiB)"
+if (( size_kb > budget_kb )); then
+    echo "wasm-size-check: budget exceeded ($size_kb > $budget_kb KiB)" >&2
+    exit 1
+fi
+'''
+
+# Full gate: web first (fast failure on frontend breakage), then rust,
+# then the browser e2e suite. `rust-gate` stays Chrome-free.
+# Output is teed to test-output/gate-<timestamp>.log; gate-latest.log symlinks to it.
+[tasks.gate]
+description = "Full quality gate: web-gate + rust-gate + browser e2e"
+run = '''
+#!/usr/bin/env bash
+set -uo pipefail
+mkdir -p test-output
+log="test-output/gate-$(date +%Y%m%d-%H%M%S).log"
+status=0
+{ mise run web-gate && mise run rust-gate && mise run e2e; } 2>&1 | tee "$log" || status=$?
+ln -sf "$(basename "$log")" test-output/gate-latest.log
+if [[ $status -eq 0 ]]; then
+    echo "GATE: PASS (web-gate + rust-gate + e2e; log: $log)"
+else
+    echo "GATE: FAIL (web-gate + rust-gate + e2e; log: $log)"
+    exit 1
+fi
+'''
+
+[tasks.fmt]
+description = "Format both cargo workspaces (leptos is detached)"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo fmt --all
+cargo fmt --manifest-path frontends/leptos/Cargo.toml
+'''
+
+# Lighthouse audit of the release build (on-demand, NOT part of the gate):
+# release trunk bundle + release server on a free port with a throwaway DB
+# and a dev-bypass user (so the real pages render, not the auth screen).
+# Every page (/quiz, /groom, /add, /labels, /account) is audited; the per-page
+# reports land in test-output/lighthouse/<page>.json and a compact score
+# table is printed. latest.json stays the /quiz report (comparable with
+# earlier runs).
+[tasks.lighthouse]
+description = "Lighthouse audit of the release build (on-demand, not in the gate)"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+(cd frontends/leptos && env -u NO_COLOR trunk build --release)
+cargo build --release -p flasher-server
+mkdir -p test-output/lighthouse
+tmp=$(mktemp -d)
+srv_pid=""
+cleanup() {
+    [[ -n "$srv_pid" ]] && kill "$srv_pid" 2>/dev/null || true
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+FLASHER_USER=lighthouse FLASHER_PORT=$port FLASHER_DB="$tmp/flasher.db" ./target/release/flasher >/dev/null 2>&1 &
+srv_pid=$!
+for _ in $(seq 1 50); do
+    curl -sf "http://localhost:$port/api/health" >/dev/null 2>&1 && break
+    sleep 0.2
+done
+pages=(quiz groom add labels account)
+for page in "${pages[@]}"; do
+    echo "auditing /$page ..."
+    CHROME_PATH="${CHROME_PATH:-/usr/bin/chromium}" pnpm dlx lighthouse "http://localhost:$port/$page" \
+        --quiet --chrome-flags="--headless --no-sandbox --disable-dev-shm-usage" \
+        --output=json --output-path="test-output/lighthouse/$page.json"
+done
+cp test-output/lighthouse/quiz.json test-output/lighthouse/latest.json
+python3 - <<'PY'
+import json
+pages = ["quiz", "groom", "add", "labels", "account"]
+reports = {p: json.load(open(f"test-output/lighthouse/{p}.json")) for p in pages}
+cats = list(reports["quiz"]["categories"].keys())
+width = max(len(c) for c in cats) + 2
+print("\n=== Lighthouse scores (per page) ===")
+print("page".ljust(9) + "".join(c.rjust(width) for c in cats))
+for p in pages:
+    scores = [round(reports[p]["categories"][c]["score"] * 100) for c in cats]
+    print(p.ljust(9) + "".join(str(s).rjust(width) for s in scores))
+print("=== Key metrics (/quiz) ===")
+audits = reports["quiz"]["audits"]
+for key in ["first-contentful-paint", "largest-contentful-paint",
+            "total-blocking-time", "cumulative-layout-shift",
+            "speed-index", "interactive"]:
+    print(f"{key}: {audits[key]['displayValue']}")
+PY
+'''
+
+# Browser e2e: real Chromium against the real `flasher` binary.
+# Tests are #[ignore = "browser"] so rust-gate never launches a browser;
+# the full `gate` runs this task at the end. Pass optional nextest args
+# after `--`.
+[tasks.e2e]
+description = "Browser e2e against the real binary (accepts optional nextest args after --)"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo nextest run --run-ignored ignored-only -p flasher-e2e --test-threads 4 "$@"
+'''
+
+[tasks.screenshots]
+description = "Capture the app screens into test-output/screenshots"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo nextest run --run-ignored ignored-only -p flasher-e2e --test-threads 4 -- screenshots
+'''
+
+# Targeted mutation testing for one crate (optionally one file).
+# --in-place reuses the warm target cache (fastest measured).
+[tasks.mutants]
+description = "Targeted mutation testing for one crate (optionally one file)"
+usage = '''
+arg "<crate>" help="Root-workspace crate to mutate"
+arg "[file]" help="Optional single source file within the crate"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+scripts/mutants-guard
+args=(-p "${usage_crate?}" --cap-lints=true --in-place)
+if [[ -n "${usage_file:-}" ]]; then
+    args+=(--file "${usage_file}")
+fi
+cargo mutants "${args[@]}"
+'''
+
+# Full mutation sweep in-place (reuses the warm target cache, fastest
+# measured; cargo-mutants 27 dropped --tmpdir and forbids --in-place with -j).
+# systemd-run wrapping: runaway mutants get OOM-killed in their own cgroup and recorded as caught.
+[tasks.mutants-all]
+description = "Full mutation sweep in-place"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+scripts/mutants-guard
+systemd-run --user --scope -p MemoryMax=20G -p MemorySwapMax=0 -p OOMPolicy=continue \
+    cargo mutants --workspace --cap-lints=true --in-place
+'''
+
+[tasks.install-hooks]
+description = "Install git hooks (worktree-aware)"
+run = "scripts/install-hooks"
+
+[tasks.clean]
+description = "Clean build artifacts (root workspace + leptos bundle)"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo clean
+rm -rf frontends/leptos/dist
+'''

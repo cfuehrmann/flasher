@@ -35,21 +35,33 @@ it literally; the conventions below are battle-tested and non-optional.
   up there (e.g. `git show master~N:backend/...` or the pre-cleanup commit)
   and cite provenance in comments.
 
-## Commands (justfile is the entry point)
+## Commands (mise.toml is the entry point)
 
-- `just server` — dev run (trunk build + axum, http://localhost:3000,
+First run per machine: `mise install` (pins in `mise.toml` + `mise.lock`;
+`[tool_config] locked = true` keeps project tools on the lockfile while
+personal `~/.config/mise/config.toml` tools still apply). After changing
+a pin in `[tools]`, re-run `mise lock -p linux-x64`. `mise tasks` lists
+every task; `mise run install-hooks` installs the git hooks once.
+
+- `mise run server` — dev run (trunk build + axum, http://localhost:3000,
   auth-free dev bypass via `FLASHER_USER`).
-- `just gate` — THE quality gate: web-gate (trunk build, ssr tests, wasm
+- `mise run gate` — THE quality gate: web-gate (trunk build, ssr tests, wasm
   size budget) + rust-gate (clippy `-D warnings`, nextest, machete, deny)
   + browser e2e. Must be green before every commit.
-- `just e2e` — browser tests only. `just screenshots` — capture all
-  screens at desktop+mobile. `just lighthouse` — per-page scores.
-- `just mutants <crate> [FILE]` — targeted mutation run. Requires a clean
-  git tree or `MUTANTS_ALLOW_DIRTY=1`.
-- Deploy: push to GitHub, then `sudo /opt/flasher/update.sh` on the
-  server (pull → build backend+frontend → restart → health check).
+- `mise run e2e` — browser tests only. `mise run screenshots` — capture all
+  screens at desktop+mobile. `mise run lighthouse` — per-page scores.
+- `mise run mutants <crate> [FILE]` — targeted mutation run (one root-workspace
+  crate, optionally one file). Requires a clean git tree or
+  `MUTANTS_ALLOW_DIRTY=1`. `mise run mutants-all` — full workspace sweep.
+- Deploy: push to GitHub, then `deploy/build-artifact.sh --ship` from a
+  development machine (build → ship → install → restart → health check; see
+  `deploy/DEPLOY.md`). The server stays toolchain-free.
 - Merging PRs: merge commits are disabled on the repo — always
   `gh pr merge <n> --squash --delete-branch`.
+
+PATH note: the pinned toolchain only takes effect when mise's binaries win
+on your PATH. If `~/.cargo/bin` precedes mise's shims, check what actually
+runs with `mise which <tool>` and `<tool> --version`.
 
 ## Testing doctrine (the owner cares about this deeply)
 
@@ -65,11 +77,11 @@ it literally; the conventions below are battle-tested and non-optional.
    sleeps/retries).
 3. Passkey ceremonies are e2e-tested with a CDP virtual authenticator.
 4. Snapshot testing: `insta` (importer golden tests, migration dumps).
-   SSR host-target tests in the leptos crate (`cargo test
+   SSR host-target tests in the leptos crate (`cargo nextest run
    --no-default-features --features ssr`) for markup/route logic.
 5. **Mutation testing** (cargo-mutants): after writing tests, run
-   `just mutants <crate>` (or the leptos manifest-path variant for
-   frontend logic); `just mutants-all` for a full workspace sweep. The
+   `mise run mutants <crate>` (or the leptos manifest-path variant for
+   frontend logic); `mise run mutants-all` for a full workspace sweep. The
    point is multi-fold, not just a coverage number:
    - *Test completeness*: line coverage says code ran; a killed mutant
      says a test would notice it breaking.
@@ -115,8 +127,8 @@ deferrals in `docs/plan.html`.
    internal API + UI + browser e2e together — never a backend without
    its user-facing test surface. Port behavior faithfully from the old
    app where it exists (cite the source in comments).
-3. `just gate` green. Targeted mutation run on new pure logic.
-4. CV check of affected screens (desktop + mobile). `just lighthouse` —
+3. `mise run gate` green. Targeted mutation run on new pure logic.
+4. CV check of affected screens (desktop + mobile). `mise run lighthouse` —
    keep scores (perf ≥ 88; others 100).
 5. Unprimed adversarial review; triage; re-verify.
 6. Update `docs/plan.html` (badge: done, one or two lines). Commit

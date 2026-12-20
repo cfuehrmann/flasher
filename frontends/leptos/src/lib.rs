@@ -162,8 +162,7 @@ pub(crate) fn focus_element_by_id(id: &str) {
 pub(crate) fn cycle_modal_focus(first_id: &str, second_id: &str, backwards: bool) {
     let active_id = document()
         .active_element()
-        .map(|element| element.id())
-        .unwrap_or_default();
+        .map_or_default(|element| element.id());
     let target = if active_id == first_id {
         second_id
     } else if active_id == second_id {

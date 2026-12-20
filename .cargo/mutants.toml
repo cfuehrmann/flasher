@@ -8,7 +8,7 @@ exclude_re = [
     "replace \\| with \\^ in base64url",
     # flasher-server main(): process bootstrap (tracing init, env config,
     # DB connect, bind, serve). Not unit-testable in-process; verified by
-    # the e2e suite booting the real server binary (just gate).
+    # the e2e suite booting the real server binary (mise run gate).
     "replace main -> Result",
     # flasher-server main() `if swept > 0`: the comparison only decides
     # whether the informational startup log line "deleted N expired
