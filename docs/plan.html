@@ -54,7 +54,7 @@ journey. Update this page briefly as active work changes; preserve completed det
 <code>crates/flasher-e2e/tests/</code>, marked <code>#[ignore = "browser"]</code>; fresh db/profile per test,
 parallel-safe state waits, db seeding through <code>flasher_store</code>. Passkeys use CDP virtual authenticators.</li>
 <li><b>No API behavior suite.</b> The internal API is covered through browser journeys; health-level smoke only.
-The sole exception is <code>flasher-server/tests/auth_negative.rs</code> for auth security rejections.</li>
+The sole exception is <code>crates/flasher-server/tests/auth_negative.rs</code> for auth security rejections.</li>
 <li><b>Fast supporting layers.</b> Public pure-core tests, real-SQLite store/importer tests with insta goldens,
 and detached-workspace host ssr tests for markup/routes. Do not turn private UI helpers into the primary test surface.</li>
 <li><b>Mutation is required.</b> Target touched root crates with <code>mise run mutants</code>, frontend with
@@ -78,7 +78,7 @@ record minor deferrals, allow one focused re-check, and stop after at most two f
 
 <h2 id="cv">5. Computer vision and Lighthouse</h2>
 <p>After every UI change run <code>mise run screenshots</code> and READ affected desktop + mobile PNGs before declaring
-done; visible breakage is a failed check. After UI-heavy work run <code>mise run lighthouse</code> for every page:
+done; visible breakage is a failed check. After every UI/feature change run <code>mise run lighthouse</code> for every page:
 performance ≥88, accessibility/best-practices/SEO 100. Optimize within reason; investigate regressions with evidence.</p>
 
 <h2 id="phase7">6. Phase 7 — Cutover, cleanup, efficiency <span class="badge b-doing">in progress</span></h2>

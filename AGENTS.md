@@ -67,9 +67,9 @@ lists tasks. `mise.toml` + `mise.lock` pin tools; after changing `[tools]`, run
    code, or harness gap; never dismiss it unread or disable it. Every mutant ends
    CAUGHT, UNVIABLE, deleted/simplified, or genuinely documented. Read
    `docs/workflows/mutation-triage.md` before runs/registry edits.
-5. **After any UI change**, regenerate and READ desktop/mobile PNGs; visible
-   breakage is breakage. After UI-heavy work, Lighthouse must keep performance
-   ≥88 and accessibility/best-practices/SEO 100.
+5. **After any UI or feature change**, regenerate and READ desktop/mobile PNGs;
+   visible breakage is breakage. Run `mise run lighthouse` after every UI/feature
+   change; it must keep performance ≥88 and accessibility/best-practices/SEO 100.
 
 ## Review and delivery — non-negotiable
 

@@ -20,8 +20,8 @@ Binding rules live in `AGENTS.md`; this is the procedure.
 
 For every UI edit, run `mise run screenshots` and READ affected desktop/mobile
 PNGs for layout, overflow, contrast, focus, content, and navigation. Iterate on
-visible breakage. For UI-heavy work, run `mise run lighthouse` on every page:
-performance ≥88; accessibility, best practices, SEO 100. Substantiate regressions.
+visible breakage. After every UI/feature change, run `mise run lighthouse` on
+every page: performance ≥88; accessibility, best practices, SEO 100. Substantiate regressions.
 
 ## Unprimed adversarial review
 
