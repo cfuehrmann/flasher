@@ -83,7 +83,10 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use chromiumoxide::browser::{Browser, BrowserConfig};
@@ -93,9 +96,10 @@ use chromiumoxide::cdp::js_protocol::runtime::{
     EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
 };
 use chromiumoxide::page::{Page, ScreenshotParams};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use tempfile::TempDir;
 use thiserror::Error;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 /// Default timeout for the `wait_*` helpers. Generous on purpose: the
@@ -107,9 +111,10 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 /// `Store::get_user_by_name(E2E_USER)`.
 pub const E2E_USER: &str = "e2e";
 
-/// Marker evaluated by [`TestHarness::console_barrier`]; removed from the
-/// collected messages once seen. Adapted from the Prepper harness
-/// (`crates/prepper-e2e/src/lib.rs`, issue #148 Phase 2).
+/// Marker evaluated by [`TestHarness::console_barrier`]; intercepted
+/// by the collector (never stored) to fence earlier events. Adapted
+/// from the Prepper harness (`crates/prepper-e2e/src/lib.rs`, issue
+/// #148 Phase 2).
 const CONSOLE_BARRIER: &str = "__flasher_e2e_console_barrier__";
 
 /// Errors surfaced by the harness. Every public method returns
@@ -243,7 +248,10 @@ impl ConsoleMessage {
 /// Pure classifier behind
 /// [`TestHarness::assert_no_console_problems_allowing`]: returns the
 /// problems in `messages`, excusing a problem only when its source is
-/// `network` and its text contains an explicitly allowed substring.
+/// `network` and its text contains a non-empty explicitly allowed
+/// substring. An empty allow pattern never excuses anything: every
+/// string contains `""`, so it would silently silence all network
+/// errors.
 pub fn console_problems(
     messages: &[ConsoleMessage],
     allowed_network_substrings: &[&str],
@@ -255,7 +263,7 @@ pub fn console_problems(
             !(message.source == "network"
                 && allowed_network_substrings
                     .iter()
-                    .any(|allow| message.text.contains(allow)))
+                    .any(|allow| !allow.is_empty() && message.text.contains(allow)))
         })
         .cloned()
         .collect()
@@ -291,8 +299,17 @@ pub struct TestHarness {
     /// Every console message and uncaught exception the page has
     /// emitted, collected from before the first navigation.
     console_messages: Arc<Mutex<Vec<ConsoleMessage>>>,
-    /// Collector tasks feeding `console_messages`; aborted in `Drop`.
-    console_tasks: Vec<JoinHandle<()>>,
+    /// Set by the single collector task once the barrier sentinel has
+    /// been seen *and* every earlier exception/log event has been
+    /// drained into `console_messages`; read by `console_barrier`.
+    console_barrier_seen: Arc<AtomicBool>,
+    /// Notified by the collector task together with setting
+    /// `console_barrier_seen`, so `console_barrier` waits without
+    /// polling.
+    console_barrier_notify: Arc<Notify>,
+    /// The single collector task feeding `console_messages` (all three
+    /// CDP streams in one `select!`); aborted in `Drop`.
+    console_task: Option<JoinHandle<()>>,
 }
 
 impl TestHarness {
@@ -329,9 +346,21 @@ impl TestHarness {
         let db_dir = TempDir::new()?;
         let db_path = db_dir.path().join("flasher.db");
 
-        let server_child =
-            spawn_server(&bin, &repo_root, &dist, port, &base_url, &db_path, mode).await?;
+        // RAII guard: any `?` below (browser launch, page creation,
+        // console capture, first navigation) drops the guard, which
+        // kills/reaps the server child and aborts any spawned task
+        // instead of leaking a live server on `port`. On success the
+        // fields are `take`n into the harness, leaving the guard a
+        // no-op.
+        let mut startup = StartupGuard {
+            server_child: Some(
+                spawn_server(&bin, &repo_root, &dist, port, &base_url, &db_path, mode).await?,
+            ),
+            handler_task: None,
+            console_task: None,
+        };
         let (browser, handler_task, profile_dir) = launch_browser().await?;
+        startup.handler_task = Some(handler_task);
         // Open at about:blank first and navigate afterwards (Prepper
         // pattern): creating the page directly on the app URL makes
         // chromiumoxide wait for the main frame's `load` lifecycle,
@@ -347,7 +376,17 @@ impl TestHarness {
             .await
             .map_err(Error::Cdp)?;
         let console_messages = Arc::new(Mutex::new(Vec::new()));
-        let console_tasks = capture_console(&page, &console_messages).await?;
+        let console_barrier_seen = Arc::new(AtomicBool::new(false));
+        let console_barrier_notify = Arc::new(Notify::new());
+        startup.console_task = Some(
+            capture_console(
+                &page,
+                &console_messages,
+                &console_barrier_seen,
+                &console_barrier_notify,
+            )
+            .await?,
+        );
         page.goto(format!("{base_url}/"))
             .await
             .map_err(Error::Cdp)?;
@@ -356,13 +395,15 @@ impl TestHarness {
             page,
             base_url,
             repo_root,
-            server_child: Some(server_child),
-            handler_task: Some(handler_task),
+            server_child: startup.server_child.take(),
+            handler_task: startup.handler_task.take(),
             _browser: browser,
             _profile_dir: profile_dir,
             db_dir,
             console_messages,
-            console_tasks,
+            console_barrier_seen,
+            console_barrier_notify,
+            console_task: startup.console_task.take(),
         })
     }
 
@@ -421,34 +462,38 @@ impl TestHarness {
 
     /// Wait until every console event emitted before this call has
     /// been collected: evaluates a sentinel `console.debug` and waits
-    /// for the collector to see it, then removes the sentinel. CDP
-    /// delivers events on the same ordered stream as command
-    /// responses, so once the sentinel has landed, any earlier
-    /// message is already in [`Self::console_messages`] — zero
+    /// (via [`Notify`], no polling) for the single collector task to
+    /// see it. Chromiumoxide's handler dispatches CDP events into
+    /// each stream's channel in wire order, and the collector drains
+    /// every immediately-ready exception/log event before signalling
+    /// the sentinel, so once this returns, any earlier exception or
+    /// log entry is already in [`Self::console_messages`] — zero
     /// arbitrary sleeps.
     pub async fn console_barrier(&self) -> Result<()> {
+        self.console_barrier_seen.store(false, Ordering::SeqCst);
         self.page
             .evaluate(format!("console.debug({})", json_str(CONSOLE_BARRIER)))
             .await
             .map_err(Error::Cdp)?;
         let deadline = Instant::now() + DEFAULT_TIMEOUT;
         loop {
-            let seen = self
-                .console_messages()
-                .iter()
-                .any(|message| message.text == CONSOLE_BARRIER);
-            if seen {
-                if let Ok(mut messages) = self.console_messages.lock() {
-                    messages.retain(|message| message.text != CONSOLE_BARRIER);
-                }
+            // Register for the notification *before* checking the
+            // flag: `notify_waiters` stores no permit, so a notify
+            // racing the check must either wake this registration or
+            // be caught by the flag check below.
+            let notified = self.console_barrier_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.console_barrier_seen.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(Error::message(
                     "console barrier sentinel never arrived".to_owned(),
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tokio::time::timeout(remaining, notified.as_mut()).await;
         }
     }
 
@@ -750,7 +795,7 @@ impl TestHarness {
 
 impl Drop for TestHarness {
     fn drop(&mut self) {
-        for task in &self.console_tasks {
+        if let Some(task) = self.console_task.take() {
             task.abort();
         }
         if let Some(task) = self.handler_task.take() {
@@ -995,105 +1040,196 @@ async fn spawn_server(
     }
 }
 
+/// RAII cleanup for [`TestHarness::start_inner`]: owns the server
+/// child and every task spawned while the harness is being built, so
+/// an early `?` kills/reaps the server and aborts the tasks instead
+/// of leaking them. Fields are `take`n into the finished harness on
+/// success, which makes this `Drop` a no-op.
+struct StartupGuard {
+    server_child: Option<Child>,
+    handler_task: Option<JoinHandle<()>>,
+    console_task: Option<JoinHandle<()>>,
+}
+
+impl Drop for StartupGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.console_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.handler_task.take() {
+            task.abort();
+        }
+        if let Some(mut child) = self.server_child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// Start collecting every console message, browser log entry and
 /// uncaught exception the page emits, from before its first
-/// navigation. The tasks run until the harness is dropped. Adapted
-/// from the Prepper harness; console calls also keep their first
-/// stack frame as location when the browser reports one.
+/// navigation. All three CDP streams are drained by ONE task
+/// (`tokio::select!`): when the barrier sentinel arrives on
+/// `consoleAPICalled`, chromiumoxide's handler has already pushed
+/// every earlier wire event into its stream's channel (it dispatches
+/// in wire order), so the collector drains all immediately-ready
+/// (`now_or_never`) exception/log items before recording the
+/// sentinel (`barrier_seen` + `notify_waiters`). That fences
+/// `Runtime.exceptionThrown` and `Log.entryAdded` behind the barrier
+/// — with separate tasks, the sentinel could be collected while an
+/// earlier exception still sat unread in its own task. The task
+/// runs until the harness is dropped. Adapted from the Prepper
+/// harness; console calls also keep their first stack frame as
+/// location when the browser reports one.
 async fn capture_console(
     page: &Page,
     messages: &Arc<Mutex<Vec<ConsoleMessage>>>,
-) -> Result<Vec<JoinHandle<()>>> {
+    barrier_seen: &Arc<AtomicBool>,
+    barrier_notify: &Arc<Notify>,
+) -> Result<JoinHandle<()>> {
     page.enable_runtime().await.map_err(Error::Cdp)?;
     page.enable_log().await.map_err(Error::Cdp)?;
-    let mut tasks = Vec::new();
-
     let mut console_events = page
         .event_listener::<EventConsoleApiCalled>()
         .await
         .map_err(Error::Cdp)?;
-    let sink = Arc::clone(messages);
-    tasks.push(tokio::spawn(async move {
-        while let Some(event) = console_events.next().await {
-            let text = event
-                .args
-                .iter()
-                .map(remote_object_text)
-                .collect::<Vec<_>>()
-                .join(" ");
-            let location = event.stack_trace.as_ref().and_then(|trace| {
-                trace
-                    .call_frames
-                    .first()
-                    .map(|frame| format!("{}:{}", frame.url, frame.line_number + 1))
-            });
-            push_console_message(
-                &sink,
-                ConsoleMessage {
-                    level: event.r#type.as_ref().to_owned(),
-                    text,
-                    location,
-                    source: "console".to_owned(),
-                },
-            );
-        }
-    }));
-
     let mut exceptions = page
         .event_listener::<EventExceptionThrown>()
         .await
         .map_err(Error::Cdp)?;
-    let sink = Arc::clone(messages);
-    tasks.push(tokio::spawn(async move {
-        while let Some(event) = exceptions.next().await {
-            let details = &event.exception_details;
-            let text = details
-                .exception
-                .as_ref()
-                .map(remote_object_text)
-                .filter(|text| !text.is_empty())
-                .unwrap_or_else(|| details.text.clone());
-            let location = details
-                .url
-                .clone()
-                .map(|url| format!("{url}:{}", details.line_number + 1));
-            push_console_message(
-                &sink,
-                ConsoleMessage {
-                    level: "exception".to_owned(),
-                    text,
-                    location,
-                    source: "exception".to_owned(),
-                },
-            );
-        }
-    }));
-
     let mut entries = page
         .event_listener::<EventEntryAdded>()
         .await
         .map_err(Error::Cdp)?;
-    let sink = Arc::clone(messages);
-    tasks.push(tokio::spawn(async move {
-        while let Some(event) = entries.next().await {
-            let entry = &event.entry;
-            let location = entry
-                .url
-                .clone()
-                .map(|url| format!("{url}:{}", entry.line_number.unwrap_or(0) + 1));
-            push_console_message(
-                &sink,
-                ConsoleMessage {
-                    level: entry.level.as_ref().to_owned(),
-                    text: entry.text.clone(),
-                    location,
-                    source: entry.source.as_ref().to_owned(),
-                },
-            );
-        }
-    }));
 
-    Ok(tasks)
+    let sink = Arc::clone(messages);
+    let seen = Arc::clone(barrier_seen);
+    let notify = Arc::clone(barrier_notify);
+    Ok(tokio::spawn(async move {
+        let mut console_open = true;
+        let mut exceptions_open = true;
+        let mut entries_open = true;
+        loop {
+            if !console_open && !exceptions_open && !entries_open {
+                break;
+            }
+            tokio::select! {
+                biased;
+                event = console_events.next(), if console_open => {
+                    match event {
+                        None => console_open = false,
+                        Some(event) => {
+                            let message = console_api_message(&event);
+                            if message.text == CONSOLE_BARRIER {
+                                // Fence: every exception/log event
+                                // emitted before the sentinel is
+                                // already queued in its channel.
+                                // Drain all of them NOW, before
+                                // recording the sentinel arrival.
+                                while exceptions_open {
+                                    match exceptions.next().now_or_never() {
+                                        Some(Some(event)) => push_console_message(
+                                            &sink,
+                                            exception_message(&event),
+                                        ),
+                                        Some(None) => {
+                                            exceptions_open = false;
+                                        }
+                                        None => break,
+                                    }
+                                }
+                                while entries_open {
+                                    match entries.next().now_or_never() {
+                                        Some(Some(event)) => push_console_message(
+                                            &sink,
+                                            entry_message(&event),
+                                        ),
+                                        Some(None) => {
+                                            entries_open = false;
+                                        }
+                                        None => break,
+                                    }
+                                }
+                                seen.store(true, Ordering::SeqCst);
+                                notify.notify_waiters();
+                            } else {
+                                push_console_message(&sink, message);
+                            }
+                        }
+                    }
+                }
+                event = exceptions.next(), if exceptions_open => {
+                    match event {
+                        None => exceptions_open = false,
+                        Some(event) => {
+                            push_console_message(&sink, exception_message(&event));
+                        }
+                    }
+                }
+                event = entries.next(), if entries_open => {
+                    match event {
+                        None => entries_open = false,
+                        Some(event) => push_console_message(&sink, entry_message(&event)),
+                    }
+                }
+            }
+        }
+    }))
+}
+
+fn console_api_message(event: &EventConsoleApiCalled) -> ConsoleMessage {
+    let text = event
+        .args
+        .iter()
+        .map(remote_object_text)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let location = event.stack_trace.as_ref().and_then(|trace| {
+        trace
+            .call_frames
+            .first()
+            .map(|frame| format!("{}:{}", frame.url, frame.line_number + 1))
+    });
+    ConsoleMessage {
+        level: event.r#type.as_ref().to_owned(),
+        text,
+        location,
+        source: "console".to_owned(),
+    }
+}
+
+fn exception_message(event: &EventExceptionThrown) -> ConsoleMessage {
+    let details = &event.exception_details;
+    let text = details
+        .exception
+        .as_ref()
+        .map(remote_object_text)
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| details.text.clone());
+    let location = details
+        .url
+        .clone()
+        .map(|url| format!("{url}:{}", details.line_number + 1));
+    ConsoleMessage {
+        level: "exception".to_owned(),
+        text,
+        location,
+        source: "exception".to_owned(),
+    }
+}
+
+fn entry_message(event: &EventEntryAdded) -> ConsoleMessage {
+    let entry = &event.entry;
+    let location = entry
+        .url
+        .clone()
+        .map(|url| format!("{url}:{}", entry.line_number.unwrap_or(0) + 1));
+    ConsoleMessage {
+        level: entry.level.as_ref().to_owned(),
+        text: entry.text.clone(),
+        location,
+        source: entry.source.as_ref().to_owned(),
+    }
 }
 
 fn push_console_message(messages: &Arc<Mutex<Vec<ConsoleMessage>>>, message: ConsoleMessage) {
@@ -1207,6 +1343,18 @@ mod tests {
         let network_warning = message("warning", "409 (Conflict)", "network");
         if !console_problems(&[network_warning], &["409 (Conflict)"]).is_empty() {
             return Err(Error::message("allowed network warning was not excused"));
+        }
+        // An empty allow pattern must never excuse: every string
+        // contains `""`, so it would silence all network errors.
+        if console_problems(std::slice::from_ref(&network), &[""]).len() != 1 {
+            return Err(Error::message(
+                "empty allow substring must not excuse network problems",
+            ));
+        }
+        if console_problems(std::slice::from_ref(&network), &["", "500"]).len() != 1 {
+            return Err(Error::message(
+                "empty allow substring beside a non-match must not excuse",
+            ));
         }
         Ok(())
     }
