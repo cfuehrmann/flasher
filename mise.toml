@@ -228,6 +228,21 @@ export FLASHER_E2E_SERVER_BIN="$PWD/target/debug/flasher"
 cargo nextest run --run-ignored ignored-only -p flasher-e2e --test-threads "$(scripts/e2e-threads)" "$@"
 '''
 
+# Console hygiene (#148 Phase 2): fresh trunk bundle + prebuilt server,
+# then only the console_hygiene_* browser tests (zero console
+# errors/warnings/exceptions on every primary screen, desktop + mobile).
+[tasks.console-check]
+description = "Console hygiene e2e only (issue #148 Phase 2)"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+(cd frontends/leptos && env -u NO_COLOR trunk build)
+cargo build -p flasher-server
+export FLASHER_E2E_SERVER_BIN="$PWD/target/debug/flasher"
+threads=$(scripts/e2e-threads)
+cargo nextest run --run-ignored ignored-only -p flasher-e2e --test-threads "$threads" -- console_hygiene_
+'''
+
 [tasks.screenshots]
 description = "Capture the app screens into test-output/screenshots"
 run = '''

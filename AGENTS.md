@@ -59,8 +59,11 @@ every task; `mise run install-hooks` installs the git hooks once.
   root nextest — the leptos ssr tests run only in `web-gate`, not duplicated).
 - `mise run e2e` — browser tests only (prebuilds `flasher-server` once and
   exports `FLASHER_E2E_SERVER_BIN`; thread count from `scripts/e2e-threads`).
-  `mise run screenshots` — capture all screens at desktop+mobile.
-  `mise run lighthouse` — per-page scores.
+- `mise run console-check` — console-hygiene browser tests only (fresh
+  trunk build, prebuilt server, `console_hygiene_*` tests asserting zero
+  console errors/warnings/exceptions via the harness CDP barrier).
+- `mise run screenshots` — capture all screens at desktop+mobile.
+- `mise run lighthouse` — per-page scores.
 - `mise run mutants <crate> [FILE]` — targeted mutation run (one root-workspace
   crate, optionally one file). Requires a clean git tree or
   `MUTANTS_ALLOW_DIRTY=1`. `mise run mutants-all` — full root-workspace sweep.
