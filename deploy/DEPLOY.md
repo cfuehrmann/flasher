@@ -43,9 +43,11 @@ run on a development machine and only the artifact travels.
 
 On the development machine, the toolchain is pinned by `mise.toml` +
 `mise.lock` (Rust + `wasm32-unknown-unknown` target, Trunk, nextest,
-machete, deny, cargo-mutants). Trunk 0.22 auto-downloads the
-`wasm-bindgen-cli` matching `frontends/leptos/Cargo.lock`, so no
-separate install is needed.
+machete, deny, cargo-mutants, sccache). `RUSTC_WRAPPER=sccache` lives
+only in `mise.toml` (dev-only), not `.cargo/config.toml`, so fallback
+`deploy/update.sh` source builds do not require it. Trunk 0.22
+auto-downloads the `wasm-bindgen-cli` matching
+`frontends/leptos/Cargo.lock`, so no separate install is needed.
 
 ```sh
 mise install   # once per machine; [tool_config] locked keeps project tools on the lockfile

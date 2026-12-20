@@ -748,8 +748,12 @@ browser e2e (clicking) together — never a backend without its user-facing test
     frontend <code>cargo deny</code> clean, prebuilt-server e2e harness, and
     <code>doctor</code>/<code>reap-targets</code>/<code>mutants-check</code> scripts
     (worktree target removal is Cargo/Trunk lock-guarded; <code>doctor</code> enforces
-    pinned versions even for same-path binaries); sccache and plan/workflow splits
-    stay Phase 2 experiments.</li>
+    pinned versions even for same-path binaries). Adopted the sccache slice: pinned
+    <code>aqua:mozilla/sccache</code> 0.14.0 + <code>RUSTC_WRAPPER=sccache</code> in
+    <code>mise.toml</code> only (<code>.cargo/config.toml</code> untouched so
+    <code>deploy/update.sh</code> source builds stay safe), fresh-worktree cold gate
+    229.04s → 110.55s at 100% hit rate (2441/2441), no incremental or mutants regression.
+    Plan/workflow/outline/console hygiene experiments remain for Phase 2.</li>
     <li><b>Review round 12 deferrals:</b> replace the pre-migration plain-file copy with a
     WAL-consistent SQLite backup, and make screenshot capture wait for async KaTeX; both are
     separate hardening tasks.</li>

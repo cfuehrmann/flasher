@@ -281,11 +281,11 @@ class DoctorTests(unittest.TestCase):
     PINS = """\
 aqua:EmbarkStudios/cargo-deny          0.22.3
 aqua:bnjbvr/cargo-machete              0.10.1
+aqua:mozilla/sccache                   0.14.0
 aqua:nextest-rs/nextest/cargo-nextest  0.9.151
 github:sourcefrog/cargo-mutants        27.1.0
 github:trunk-rs/trunk                  0.22.2
 rust                                   1.100.1
-aqua:mozilla/sccache                   0.14.0
 """
 
     def setUp(self):
