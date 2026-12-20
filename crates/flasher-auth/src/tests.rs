@@ -12,9 +12,11 @@
 
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use webauthn_authenticator_rs::WebauthnAuthenticator;
 use webauthn_authenticator_rs::prelude::Url;
 use webauthn_authenticator_rs::softpasskey::SoftPasskey;
+use webauthn_rs::prelude::COSEAlgorithm;
 
 use super::*;
 
@@ -34,8 +36,10 @@ fn round_trip() -> Result<(Auth, Passkey, AuthenticationResult), Box<dyn std::er
     let handle = Auth::user_handle_for(1);
     let origin = Url::parse(ORIGIN)?;
     // falsify_uv = true: the software token claims user verification was
-    // performed (our ceremonies require UV).
-    let mut token = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    // performed (our ceremonies require UV). In 0.6 `WebauthnAuthenticator`
+    // is a trait implemented directly by `SoftPasskey`, so the ceremony
+    // methods are called on the soft token itself.
+    let mut token = SoftPasskey::new(true);
 
     // Registration ceremony. The soft token cannot create resident keys,
     // so it gets a COPY of the options with residence downgraded (a
@@ -118,22 +122,22 @@ fn base64url_rfc4648_no_pad_vectors() {
 }
 
 #[test]
-fn base64url_all_byte_values_match_the_reference() -> TestResult {
+fn base64url_all_byte_values_match_the_reference() {
     // Every byte value (also exercises every 6-bit index of the alphabet)
-    // against the reference encoding webauthn-rs serializes.
+    // against the reference encoding. The `base64` crate is the engine
+    // behind webauthn-rs's own serialization, so this pins our hand-rolled
+    // encoder to an independent implementation (`Base64UrlSafeData` was
+    // removed in webauthn-rs 0.6).
     let bytes: Vec<u8> = (0..=255).collect();
-    let reference = serde_json::to_value(Base64UrlSafeData::from(bytes.clone()))?;
-    assert_eq!(
-        base64url_string(&bytes),
-        reference.as_str().ok_or("not a string")?
-    );
-    Ok(())
+    let reference = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes);
+    assert_eq!(base64url_string(&bytes), reference);
 }
 
 #[test]
-fn base64url_matches_what_webauthn_serializes() -> TestResult {
+fn base64url_matches_what_webauthn_serializes() {
     // Pin the hand-rolled encoder against the reference encoding
-    // (Base64UrlSafeData's serde output) for every chunk remainder.
+    // (`URL_SAFE_NO_PAD`, what webauthn-rs serializes with) for every
+    // chunk remainder.
     for bytes in [
         &b""[..],
         b"f",
@@ -145,13 +149,9 @@ fn base64url_matches_what_webauthn_serializes() -> TestResult {
         &[0xff, 0xee, 0xdd],
         &[0x00],
     ] {
-        let reference = serde_json::to_value(Base64UrlSafeData::from(bytes.to_vec()))?;
-        assert_eq!(
-            super::base64url(bytes),
-            reference.as_str().ok_or("not a string")?
-        );
+        let reference = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        assert_eq!(super::base64url(bytes), reference);
     }
-    Ok(())
 }
 
 #[test]
@@ -161,6 +161,47 @@ fn registered_passkey_serializes_through_json_for_storage() -> TestResult {
     let json = serde_json::to_string(&passkey)?;
     let restored: Passkey = serde_json::from_str(&json)?;
     assert_eq!(restored, passkey);
+    Ok(())
+}
+
+/// A `Passkey` blob serialized by webauthn-rs **0.5.5** (the OpenSSL line)
+/// from a real soft-authenticator registration, captured before the 0.6
+/// upgrade. Blobs live in the `passkeys.data` column and outlive releases,
+/// so 0.6 must still read what 0.5 wrote — otherwise the upgrade locks
+/// every registered passkey out of the app.
+///
+/// One 0.6 representation change is known and unreachable here: the P-521
+/// algorithm variant was renamed `ES512` -> `ES521` without a serde alias,
+/// so such a blob would no longer load (0.6 also refuses P-521
+/// signatures). 0.5 offered only ES256/RS256 (`COSEAlgorithm::secure_algs`),
+/// so no Flasher passkey can be P-521. Keep that in mind before widening
+/// the algorithm list.
+const PASSKEY_WRITTEN_BY_0_5_5: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/passkey-v5-0.5.5.json"
+));
+
+#[test]
+fn passkey_blob_written_by_webauthn_rs_0_5_still_loads_and_reserializes() -> TestResult {
+    let passkey: Passkey = serde_json::from_str(PASSKEY_WRITTEN_BY_0_5_5)?;
+    assert_eq!(
+        base64url(passkey.cred_id()),
+        "PHosa53bPUmM9-jE3OokFzq0T0hQPaKwLscpfbTuDvo"
+    );
+    assert_eq!(
+        *passkey.cred_algorithm(),
+        COSEAlgorithm::ES256,
+        "the stored public key must still parse"
+    );
+    // The login path loads the blob, verifies against it, then persists the
+    // updated counter. Re-serializing must therefore keep every field, not
+    // add or rename one, so the row stays readable by this version on the
+    // next run.
+    assert_eq!(
+        serde_json::to_value(&passkey)?,
+        serde_json::from_str::<serde_json::Value>(PASSKEY_WRITTEN_BY_0_5_5)?,
+        "0.6 must not change the stored JSON shape"
+    );
     Ok(())
 }
 

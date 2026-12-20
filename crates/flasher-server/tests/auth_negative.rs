@@ -29,7 +29,7 @@ use webauthn_authenticator_rs::softpasskey::SoftPasskey;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 type ServerHandle = tokio::task::JoinHandle<std::io::Result<()>>;
-type SoftToken = WebauthnAuthenticator<SoftPasskey>;
+type SoftToken = SoftPasskey;
 
 const ORIGIN: &str = "http://localhost:3000";
 
@@ -186,7 +186,7 @@ async fn bootstrap_register(
     base: &str,
     username: &str,
 ) -> Result<(SoftToken, String), Box<dyn std::error::Error>> {
-    let mut token = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut token = SoftPasskey::new(true);
     let (ceremony, options) = register_start(base, None, username).await?;
     let credential = do_registration(&mut token, &options)?;
     let credential_id = credential["rawId"]
@@ -222,7 +222,7 @@ async fn register_finish_rejects_a_ceremony_bound_to_another_user() -> TestResul
     let (base, server) = start(AppState::new(store, test_auth()?)).await?;
 
     // Alice starts the ceremony (bound to her user handle)...
-    let mut token = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut token = SoftPasskey::new(true);
     let (ceremony, options) = register_start(&base, Some("sess-alice"), "alice").await?;
     let credential = do_registration(&mut token, &options)?;
     // ...but Bob's session finishes it.
@@ -392,7 +392,7 @@ async fn register_finish_maps_a_generic_store_failure_to_500() -> TestResult {
         .await?;
     let (base, server) = start(AppState::new(store.clone(), test_auth()?)).await?;
 
-    let mut token = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut token = SoftPasskey::new(true);
     let (ceremony, options) = register_start(&base, Some("sess-alice"), "alice").await?;
     let credential = do_registration(&mut token, &options)?;
     sqlx::query(
@@ -626,7 +626,7 @@ async fn bootstrap_finish_is_rejected_once_a_passkey_exists() -> TestResult {
     let (base, server) = start(AppState::new(store.clone(), test_auth()?)).await?;
 
     // Open bootstrap: the ceremony starts fine...
-    let mut token = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut token = SoftPasskey::new(true);
     let (ceremony, options) = register_start(&base, None, "mallory").await?;
     let credential = do_registration(&mut token, &options)?;
     // ...but another browser finished first: a passkey now exists.
@@ -662,7 +662,7 @@ async fn duplicate_credential_finish_is_a_conflict() -> TestResult {
         .await?;
     let (base, server) = start(AppState::new(store.clone(), test_auth()?)).await?;
 
-    let mut token = WebauthnAuthenticator::new(SoftPasskey::new(true));
+    let mut token = SoftPasskey::new(true);
     let (ceremony, options) = register_start(&base, Some("sess-alice"), "alice").await?;
     let credential = do_registration(&mut token, &options)?;
     let credential_id = credential["rawId"]

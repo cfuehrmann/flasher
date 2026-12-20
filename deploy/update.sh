@@ -8,7 +8,8 @@
 #   sudo /opt/flasher/update.sh --artifact /tmp/flasher-artifact-<rev>.tar.gz
 #
 # Artifact contents:
-#   MANIFEST               app=flasher, rev=<git rev>, built=<date>, builder=<host>
+#   MANIFEST               app=flasher, rev=<git rev>, tree=<clean|dirty>,
+#                          built=<date>, builder=<host>, glibc_max=<version>
 #   bin/flasher            the server binary
 #   bin/flasher-migrate    the migration binary
 #   dist/                  the built Leptos frontend

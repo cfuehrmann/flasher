@@ -18,12 +18,19 @@ uuid = { version = "1", features = ["v4"] }
 # the discoverable (username-less) authentication API; the forced
 # `mediation: "conditional"` hint is dropped again in start_authentication
 # because login here is button-driven, not autofill.
-webauthn-rs = { version = "0.5", default-features = false, features = [
+# 0.6 switches crypto from system OpenSSL to pure-Rust `crypto-glue`, so
+# shipped binaries no longer depend on the build host's libssl/libcrypto
+# sonames (issue #146: an OpenSSL 4 build host produced libssl.so.4 which
+# the OpenSSL 3 server could not load).
+webauthn-rs = { version = "0.6", default-features = false, features = [
     "conditional-ui",
 ] }
 
 [dev-dependencies]
 # Software authenticator for the pure-Rust ceremony round-trip test.
-webauthn-authenticator-rs = { version = "0.5", default-features = false, features = [
+webauthn-authenticator-rs = { version = "0.6", default-features = false, features = [
     "softpasskey",
 ] }
+# Reference base64url encoder for the hand-rolled `base64url` test
+# (`Base64UrlSafeData` was removed in webauthn-rs 0.6).
+base64 = "0.23"
