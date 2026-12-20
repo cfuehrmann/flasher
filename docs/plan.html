@@ -753,7 +753,16 @@ browser e2e (clicking) together — never a backend without its user-facing test
     <code>mise.toml</code> only (<code>.cargo/config.toml</code> untouched so
     <code>deploy/update.sh</code> source builds stay safe), fresh-worktree cold gate
     229.04s → 110.55s at 100% hit rate (2441/2441), no incremental or mutants regression.
-    Plan/workflow/outline/console hygiene experiments remain for Phase 2.</li>
+    Plan/workflow/outline experiments remain for Phase 2.</li>
+    <li class="done"><b><span class="badge b-done">done</span> Issue #148 — efficiency audit, Phase 2
+    (browser console hygiene &amp; deterministic waits):</b> the e2e harness now captures CDP
+    <code>Runtime</code>/<code>Log</code> events from before first navigation
+    (<code>ConsoleMessage</code> + sentinel-barrier <code>assert_no_console_problems[_allowing]</code>,
+    adapted from Prepper); <code>11_regressions.rs</code> drops its drain loops and fixed sleeps for
+    in-page timer markers + the barrier; new <code>console_hygiene_*</code> tests cover Quiz, Groom,
+    Add/Editor, Labels and Account/Passkey at desktop + mobile via <code>mise run console-check</code>
+    (warm 2.45s). No real console error/warning was found on any primary flow. Full e2e 79 tests:
+    23.54s / 24.65s warm vs Phase 1's 21.3–22.6s at 74 tests (delta is the 5 new tests), 0 flakes.</li>
     <li><b>Review round 12 deferrals:</b> replace the pre-migration plain-file copy with a
     WAL-consistent SQLite backup, and make screenshot capture wait for async KaTeX; both are
     separate hardening tasks.</li>

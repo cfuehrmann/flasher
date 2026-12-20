@@ -83,10 +83,15 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
+use chromiumoxide::cdp::browser_protocol::log::EventEntryAdded;
+use chromiumoxide::cdp::js_protocol::runtime::{
+    EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
+};
 use chromiumoxide::page::{Page, ScreenshotParams};
 use futures::StreamExt;
 use tempfile::TempDir;
@@ -101,6 +106,11 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 /// The server upserts this user at startup; look up its id via
 /// `Store::get_user_by_name(E2E_USER)`.
 pub const E2E_USER: &str = "e2e";
+
+/// Marker evaluated by [`TestHarness::console_barrier`]; removed from the
+/// collected messages once seen. Adapted from the Prepper harness
+/// (`crates/prepper-e2e/src/lib.rs`, issue #148 Phase 2).
+const CONSOLE_BARRIER: &str = "__flasher_e2e_console_barrier__";
 
 /// Errors surfaced by the harness. Every public method returns
 /// [`Result`]; tests use `?` and never unwrap.
@@ -192,6 +202,65 @@ impl Error {
     }
 }
 
+/// A console message or uncaught runtime error observed in the page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsoleMessage {
+    /// `error`, `warning`, `info`, `log`, `debug`, `assert`, or
+    /// `exception` for an uncaught runtime error.
+    pub level: String,
+    /// Rendered message text.
+    pub text: String,
+    /// Source location (`url:line`) when the browser reported one.
+    pub location: Option<String>,
+    /// CDP log source: `network` for a failed resource load, `console`
+    /// for `console.*` calls, `exception` for an uncaught runtime error.
+    /// Only `network` lines can be tolerated
+    /// (`assert_no_console_problems_allowing`), because Chromium logs
+    /// those for every 4xx/5xx response the app handles.
+    pub source: String,
+}
+
+impl ConsoleMessage {
+    /// True for browser-reported errors: `console.error`, failed
+    /// `console.assert` and uncaught exceptions.
+    pub fn is_error(&self) -> bool {
+        matches!(self.level.as_str(), "error" | "assert" | "exception")
+    }
+
+    /// True for `console.warn` output (including framework diagnostics).
+    pub fn is_warning(&self) -> bool {
+        self.level == "warning"
+    }
+
+    /// True for anything the app must not put in the console: errors,
+    /// uncaught exceptions and warnings. Informational output (`log`,
+    /// `info`, `debug`) is not a problem.
+    pub fn is_problem(&self) -> bool {
+        self.is_error() || self.is_warning()
+    }
+}
+
+/// Pure classifier behind
+/// [`TestHarness::assert_no_console_problems_allowing`]: returns the
+/// problems in `messages`, excusing a problem only when its source is
+/// `network` and its text contains an explicitly allowed substring.
+pub fn console_problems(
+    messages: &[ConsoleMessage],
+    allowed_network_substrings: &[&str],
+) -> Vec<ConsoleMessage> {
+    messages
+        .iter()
+        .filter(|message| message.is_problem())
+        .filter(|message| {
+            !(message.source == "network"
+                && allowed_network_substrings
+                    .iter()
+                    .any(|allow| message.text.contains(allow)))
+        })
+        .cloned()
+        .collect()
+}
+
 /// One-test fixture: real `flasher` server subprocess + headless
 /// Chromium page. Construct with [`TestHarness::start`]; drop tears
 /// everything down.
@@ -219,6 +288,11 @@ pub struct TestHarness {
     /// it drops after the server child (killed in `Drop`) released the
     /// database files.
     db_dir: TempDir,
+    /// Every console message and uncaught exception the page has
+    /// emitted, collected from before the first navigation.
+    console_messages: Arc<Mutex<Vec<ConsoleMessage>>>,
+    /// Collector tasks feeding `console_messages`; aborted in `Drop`.
+    console_tasks: Vec<JoinHandle<()>>,
 }
 
 impl TestHarness {
@@ -258,10 +332,13 @@ impl TestHarness {
         let server_child =
             spawn_server(&bin, &repo_root, &dist, port, &base_url, &db_path, mode).await?;
         let (browser, handler_task, profile_dir) = launch_browser().await?;
-        let page = browser
-            .new_page(format!("{base_url}/"))
-            .await
-            .map_err(Error::Cdp)?;
+        // Open at about:blank first and navigate afterwards (Prepper
+        // pattern): creating the page directly on the app URL makes
+        // chromiumoxide wait for the main frame's `load` lifecycle,
+        // which the app's History API writes can clear, so the wait
+        // never completes. It also lets console capture be enabled
+        // before the first navigation.
+        let page = browser.new_page("about:blank").await.map_err(Error::Cdp)?;
         // Chromium's headless default CSS viewport is narrower than the
         // window size above. Keep the harness's baseline on the desktop
         // layout; tests that cover responsive layouts set their viewport
@@ -269,7 +346,11 @@ impl TestHarness {
         page.execute(SetDeviceMetricsOverrideParams::new(1280, 800, 1.0, false))
             .await
             .map_err(Error::Cdp)?;
-        page.wait_for_navigation().await.map_err(Error::Cdp)?;
+        let console_messages = Arc::new(Mutex::new(Vec::new()));
+        let console_tasks = capture_console(&page, &console_messages).await?;
+        page.goto(format!("{base_url}/"))
+            .await
+            .map_err(Error::Cdp)?;
 
         Ok(Self {
             page,
@@ -280,6 +361,8 @@ impl TestHarness {
             _browser: browser,
             _profile_dir: profile_dir,
             db_dir,
+            console_messages,
+            console_tasks,
         })
     }
 
@@ -324,6 +407,87 @@ impl TestHarness {
         )
         .await?;
         Ok(id)
+    }
+
+    /// Every console message and uncaught exception seen so far, in
+    /// arrival order. Call [`Self::console_barrier`] first if the
+    /// check must include everything emitted up to a particular
+    /// interaction.
+    pub fn console_messages(&self) -> Vec<ConsoleMessage> {
+        self.console_messages
+            .lock()
+            .map_or_default(|messages| messages.clone())
+    }
+
+    /// Wait until every console event emitted before this call has
+    /// been collected: evaluates a sentinel `console.debug` and waits
+    /// for the collector to see it, then removes the sentinel. CDP
+    /// delivers events on the same ordered stream as command
+    /// responses, so once the sentinel has landed, any earlier
+    /// message is already in [`Self::console_messages`] — zero
+    /// arbitrary sleeps.
+    pub async fn console_barrier(&self) -> Result<()> {
+        self.page
+            .evaluate(format!("console.debug({})", json_str(CONSOLE_BARRIER)))
+            .await
+            .map_err(Error::Cdp)?;
+        let deadline = Instant::now() + DEFAULT_TIMEOUT;
+        loop {
+            let seen = self
+                .console_messages()
+                .iter()
+                .any(|message| message.text == CONSOLE_BARRIER);
+            if seen {
+                if let Ok(mut messages) = self.console_messages.lock() {
+                    messages.retain(|message| message.text != CONSOLE_BARRIER);
+                }
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::message(
+                    "console barrier sentinel never arrived".to_owned(),
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Assert the page logged no errors and no warnings during the
+    /// interactions so far (after a [`Self::console_barrier`]).
+    pub async fn assert_no_console_problems(&self) -> Result<()> {
+        self.assert_no_console_problems_allowing(&[]).await
+    }
+
+    /// [`Self::assert_no_console_problems`] with tolerated browser
+    /// network logs: a problem is excused only when its source is
+    /// `network` and its text contains an allowed substring. Use it
+    /// only for an HTTP error status a test deliberately triggers:
+    /// Chromium logs "Failed to load resource" for every 4xx/5xx
+    /// response, which is not app logging, while any app-emitted
+    /// message in the same flow still fails the test.
+    pub async fn assert_no_console_problems_allowing(
+        &self,
+        allowed_network_substrings: &[&str],
+    ) -> Result<()> {
+        self.console_barrier().await?;
+        let problems = console_problems(&self.console_messages(), allowed_network_substrings);
+        if problems.is_empty() {
+            return Ok(());
+        }
+        let rendered = problems
+            .iter()
+            .map(|message| {
+                let location = message
+                    .location
+                    .as_deref()
+                    .map_or_default(|location| format!(" ({location})"));
+                format!("[{}] {}{location}", message.level, message.text)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Err(Error::message(format!(
+            "browser console problems:\n{rendered}"
+        )))
     }
 
     /// Value of the `__Host-session` cookie, read via the CDP
@@ -586,6 +750,9 @@ impl TestHarness {
 
 impl Drop for TestHarness {
     fn drop(&mut self) {
+        for task in &self.console_tasks {
+            task.abort();
+        }
         if let Some(task) = self.handler_task.take() {
             task.abort();
         }
@@ -828,6 +995,124 @@ async fn spawn_server(
     }
 }
 
+/// Start collecting every console message, browser log entry and
+/// uncaught exception the page emits, from before its first
+/// navigation. The tasks run until the harness is dropped. Adapted
+/// from the Prepper harness; console calls also keep their first
+/// stack frame as location when the browser reports one.
+async fn capture_console(
+    page: &Page,
+    messages: &Arc<Mutex<Vec<ConsoleMessage>>>,
+) -> Result<Vec<JoinHandle<()>>> {
+    page.enable_runtime().await.map_err(Error::Cdp)?;
+    page.enable_log().await.map_err(Error::Cdp)?;
+    let mut tasks = Vec::new();
+
+    let mut console_events = page
+        .event_listener::<EventConsoleApiCalled>()
+        .await
+        .map_err(Error::Cdp)?;
+    let sink = Arc::clone(messages);
+    tasks.push(tokio::spawn(async move {
+        while let Some(event) = console_events.next().await {
+            let text = event
+                .args
+                .iter()
+                .map(remote_object_text)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let location = event.stack_trace.as_ref().and_then(|trace| {
+                trace
+                    .call_frames
+                    .first()
+                    .map(|frame| format!("{}:{}", frame.url, frame.line_number + 1))
+            });
+            push_console_message(
+                &sink,
+                ConsoleMessage {
+                    level: event.r#type.as_ref().to_owned(),
+                    text,
+                    location,
+                    source: "console".to_owned(),
+                },
+            );
+        }
+    }));
+
+    let mut exceptions = page
+        .event_listener::<EventExceptionThrown>()
+        .await
+        .map_err(Error::Cdp)?;
+    let sink = Arc::clone(messages);
+    tasks.push(tokio::spawn(async move {
+        while let Some(event) = exceptions.next().await {
+            let details = &event.exception_details;
+            let text = details
+                .exception
+                .as_ref()
+                .map(remote_object_text)
+                .filter(|text| !text.is_empty())
+                .unwrap_or_else(|| details.text.clone());
+            let location = details
+                .url
+                .clone()
+                .map(|url| format!("{url}:{}", details.line_number + 1));
+            push_console_message(
+                &sink,
+                ConsoleMessage {
+                    level: "exception".to_owned(),
+                    text,
+                    location,
+                    source: "exception".to_owned(),
+                },
+            );
+        }
+    }));
+
+    let mut entries = page
+        .event_listener::<EventEntryAdded>()
+        .await
+        .map_err(Error::Cdp)?;
+    let sink = Arc::clone(messages);
+    tasks.push(tokio::spawn(async move {
+        while let Some(event) = entries.next().await {
+            let entry = &event.entry;
+            let location = entry
+                .url
+                .clone()
+                .map(|url| format!("{url}:{}", entry.line_number.unwrap_or(0) + 1));
+            push_console_message(
+                &sink,
+                ConsoleMessage {
+                    level: entry.level.as_ref().to_owned(),
+                    text: entry.text.clone(),
+                    location,
+                    source: entry.source.as_ref().to_owned(),
+                },
+            );
+        }
+    }));
+
+    Ok(tasks)
+}
+
+fn push_console_message(messages: &Arc<Mutex<Vec<ConsoleMessage>>>, message: ConsoleMessage) {
+    if let Ok(mut messages) = messages.lock() {
+        messages.push(message);
+    }
+}
+
+/// Render a CDP remote object the way `DevTools` would print it.
+fn remote_object_text(object: &RemoteObject) -> String {
+    if let Some(value) = &object.value {
+        return match value {
+            serde_json::Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+    }
+    object.description.clone().unwrap_or_default()
+}
+
 /// Launch headless Chromium with a unique per-test profile dir (see
 /// [`TestHarness::profile_dir`] for why this matters).
 async fn launch_browser() -> Result<(Browser, JoinHandle<()>, TempDir)> {
@@ -857,7 +1142,74 @@ fn json_str(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Error, repo_root, resolve_prebuilt_server_bin};
+    use super::{ConsoleMessage, Error, console_problems, repo_root, resolve_prebuilt_server_bin};
+
+    fn message(level: &str, text: &str, source: &str) -> ConsoleMessage {
+        ConsoleMessage {
+            level: level.to_owned(),
+            text: text.to_owned(),
+            location: None,
+            source: source.to_owned(),
+        }
+    }
+
+    #[test]
+    fn classifier_flags_errors_asserts_exceptions_and_warnings() -> super::Result<()> {
+        for level in ["error", "assert", "exception", "warning"] {
+            let m = message(level, "boom", "console");
+            if !m.is_problem() {
+                return Err(Error::message(format!("{level} must be a problem")));
+            }
+        }
+        for level in ["log", "info", "debug"] {
+            let m = message(level, "note", "console");
+            if m.is_problem() {
+                return Err(Error::message(format!("{level} must not be a problem")));
+            }
+        }
+        let all = vec![
+            message("error", "e", "console"),
+            message("warning", "w", "console"),
+            message("log", "l", "console"),
+            message("exception", "x", "exception"),
+        ];
+        let problems = console_problems(&all, &[]);
+        if problems.len() != 3 {
+            return Err(Error::message(format!(
+                "expected 3 problems, got {problems:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn classifier_excuses_only_allowed_network_problems() -> super::Result<()> {
+        let network = message(
+            "error",
+            "Failed to load resource: the server responded with a status of 409 (Conflict)",
+            "network",
+        );
+        if !console_problems(std::slice::from_ref(&network), &["409 (Conflict)"]).is_empty() {
+            return Err(Error::message("allowed network problem was not excused"));
+        }
+        if console_problems(std::slice::from_ref(&network), &[]).len() != 1 {
+            return Err(Error::message("network problem without allow must fail"));
+        }
+        if console_problems(std::slice::from_ref(&network), &["500"]).len() != 1 {
+            return Err(Error::message(
+                "non-matching allow substring must not excuse",
+            ));
+        }
+        let app_error = message("error", "409 (Conflict) from app", "console");
+        if console_problems(&[app_error], &["409 (Conflict)"]).len() != 1 {
+            return Err(Error::message("non-network problem must never be excused"));
+        }
+        let network_warning = message("warning", "409 (Conflict)", "network");
+        if !console_problems(&[network_warning], &["409 (Conflict)"]).is_empty() {
+            return Err(Error::message("allowed network warning was not excused"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn repo_root_finds_mise_toml_and_cargo_toml() -> super::Result<()> {

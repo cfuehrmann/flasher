@@ -1,71 +1,51 @@
 //! Browser regressions found through Chromium `DevTools` inspection.
+//!
+//! Console assertions use the harness's deterministic CDP capture +
+//! barrier (`assert_no_console_problems`): no polling loops, no fixed
+//! sleeps. Where a regression needs a debounced timer to have fired,
+//! the test arms an in-page timer marker (a DOM element appended
+//! after a delay longer than the app's debounce) and waits for that
+//! element by selector — a state-based wait on the same JS timer
+//! queue that would have fired the debounced callback.
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use chromiumoxide::cdp::js_protocol::runtime::{EventConsoleApiCalled, EventExceptionThrown};
 use flasher_e2e::{Error, Result, TestHarness};
-use futures::{Stream, StreamExt};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-async fn drain_console(
-    console: &mut (impl Stream<Item = Arc<EventConsoleApiCalled>> + Unpin),
-    exceptions: &mut (impl Stream<Item = Arc<EventExceptionThrown>> + Unpin),
-) -> Vec<String> {
-    let mut lines = Vec::new();
-    loop {
-        let mut received = false;
-        if let Ok(Some(event)) =
-            tokio::time::timeout(Duration::from_millis(100), console.next()).await
-        {
-            let args = event
-                .args
-                .iter()
-                .filter_map(|arg| {
-                    arg.value
-                        .as_ref()
-                        .map(ToString::to_string)
-                        .or_else(|| arg.description.clone())
-                })
-                .collect::<Vec<_>>()
-                .join(" | ");
-            lines.push(format!("console {:?}: {args}", event.r#type));
-            received = true;
-        }
-        if let Ok(Some(event)) =
-            tokio::time::timeout(Duration::from_millis(100), exceptions.next()).await
-        {
-            let details = &event.exception_details;
-            let description = details
-                .exception
-                .as_ref()
-                .and_then(|exception| exception.description.as_deref())
-                .unwrap_or("");
-            lines.push(format!("exception {}: {description}", details.text));
-            received = true;
-        }
-        if !received {
-            break;
-        }
+/// Arm an in-page marker timer: after `delay_ms` (longer than the
+/// app debounce under test) it appends `#e2e-probe-done` to the body.
+/// Same-page timers fire in expiry order, so once the marker exists
+/// any shorter debounced callback scheduled earlier has already run
+/// (or been cancelled by disposal).
+async fn arm_timer_probe(h: &TestHarness, delay_ms: u32) -> Result<()> {
+    h.eval::<bool>(&format!(
+        "(() => {{ setTimeout(() => {{ const d = document.createElement('div'); \
+         d.id = 'e2e-probe-done'; document.body.appendChild(d); }}, {delay_ms}); \
+         return true; }})()"
+    ))
+    .await?;
+    Ok(())
+}
+
+async fn wait_timer_probe(h: &TestHarness) -> Result<()> {
+    h.wait_for_selector("#e2e-probe-done", TIMEOUT).await
+}
+
+/// Assert no collected console message mentions `needle`.
+fn assert_no_message_mentions(h: &TestHarness, needle: &str, what: &str) -> Result<()> {
+    let messages = h.console_messages();
+    if messages.iter().any(|m| m.text.contains(needle)) {
+        return Err(Error::message(format!("{what}: {messages:?}")));
     }
-    lines
+    Ok(())
 }
 
 #[tokio::test]
 #[ignore = "browser"]
 async fn leaving_groom_during_search_debounce_is_console_clean() -> Result<()> {
     let h = TestHarness::start().await?;
-    let mut console = h
-        .page
-        .event_listener::<EventConsoleApiCalled>()
-        .await
-        .map_err(Error::Cdp)?;
-    let mut exceptions = h
-        .page
-        .event_listener::<EventExceptionThrown>()
-        .await
-        .map_err(Error::Cdp)?;
 
     h.goto("/").await?;
     h.click("#tab-groom").await?;
@@ -74,64 +54,52 @@ async fn leaving_groom_during_search_debounce_is_console_clean() -> Result<()> {
 
     // Leave Groom before its 300 ms search debounce can fire. Before the
     // fix, the callback accessed a disposed RwSignal and Chromium reported
-    // both a panic and a matching uncaught exception.
+    // both a panic and a matching uncaught exception. The 450 ms probe
+    // (armed after the last keystroke) fires only after that debounce
+    // window has elapsed, so the barrier below covers the callback.
     h.type_into("#groom-search", "probe").await?;
     h.click("#groom-clear").await?;
+    arm_timer_probe(&h, 450).await?;
     h.click("#tab-labels").await?;
     h.wait_for_selector("#labels-empty", TIMEOUT).await?;
+    wait_timer_probe(&h).await?;
 
-    let messages = drain_console(&mut console, &mut exceptions).await;
-    if messages
-        .iter()
-        .any(|message| message.contains("already been disposed"))
-    {
-        return Err(Error::message(format!(
-            "Groom navigation emitted a disposed-reactive-value console error: {messages:?}"
-        )));
-    }
-    Ok(())
+    h.assert_no_console_problems().await?;
+    assert_no_message_mentions(
+        &h,
+        "already been disposed",
+        "Groom navigation emitted a disposed-reactive-value console error",
+    )
 }
 
 #[tokio::test]
 #[ignore = "browser"]
 async fn leaving_groom_during_resize_debounce_is_console_clean() -> Result<()> {
     let h = TestHarness::start().await?;
-    let mut console = h
-        .page
-        .event_listener::<EventConsoleApiCalled>()
-        .await
-        .map_err(Error::Cdp)?;
-    let mut exceptions = h
-        .page
-        .event_listener::<EventExceptionThrown>()
-        .await
-        .map_err(Error::Cdp)?;
 
     h.goto("/").await?;
     h.click("#tab-groom").await?;
     h.wait_for_selector("#groom-search", TIMEOUT).await?;
 
     // A window drag dispatches a burst of resize events. Leave Groom while
-    // those callbacks are still debounced. Before the fix, their generation
-    // signal was disposed with the component and the timer then panicked.
+    // those callbacks are still debounced (150 ms). Before the fix, their
+    // generation signal was disposed with the component and the timer then
+    // panicked. The 450 ms probe outlasts the resize debounce window.
     h.eval::<bool>(
         "(() => { for (let i = 0; i < 12; i++) window.dispatchEvent(new Event('resize')); return true; })()",
     )
     .await?;
+    arm_timer_probe(&h, 450).await?;
     h.click("#tab-labels").await?;
     h.wait_for_selector("#labels-empty", TIMEOUT).await?;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_timer_probe(&h).await?;
 
-    let messages = drain_console(&mut console, &mut exceptions).await;
-    if messages
-        .iter()
-        .any(|message| message.contains("already been disposed"))
-    {
-        return Err(Error::message(format!(
-            "Groom navigation emitted a disposed-reactive-value console error after resize: {messages:?}"
-        )));
-    }
-    Ok(())
+    h.assert_no_console_problems().await?;
+    assert_no_message_mentions(
+        &h,
+        "already been disposed",
+        "Groom navigation emitted a disposed-reactive-value console error after resize",
+    )
 }
 
 #[tokio::test]
@@ -153,23 +121,13 @@ async fn editor_labels_are_associated_with_controls() -> Result<()> {
             "editor contains labels without associated controls: {unassociated:?}"
         )));
     }
-    Ok(())
+    h.assert_no_console_problems().await
 }
 
 #[tokio::test]
 #[ignore = "browser"]
 async fn wasm_preload_does_not_emit_unsupported_sri_warning() -> Result<()> {
     let h = TestHarness::start().await?;
-    let mut console = h
-        .page
-        .event_listener::<EventConsoleApiCalled>()
-        .await
-        .map_err(Error::Cdp)?;
-    let mut exceptions = h
-        .page
-        .event_listener::<EventExceptionThrown>()
-        .await
-        .map_err(Error::Cdp)?;
 
     h.goto("/quiz").await?;
     h.wait_for_selector("#tab-quiz", TIMEOUT).await?;
@@ -183,32 +141,23 @@ async fn wasm_preload_does_not_emit_unsupported_sri_warning() -> Result<()> {
         ));
     }
 
-    let messages = drain_console(&mut console, &mut exceptions).await;
+    h.console_barrier().await?;
+    let messages = h.console_messages();
     if messages
         .iter()
-        .any(|message| message.contains("integrity") && message.contains("preload"))
+        .any(|m| m.text.contains("integrity") && m.text.contains("preload"))
     {
         return Err(Error::message(format!(
             "the WASM preload emitted an unsupported-SRI console warning: {messages:?}"
         )));
     }
-    Ok(())
+    h.assert_no_console_problems().await
 }
 
 #[tokio::test]
 #[ignore = "browser"]
 async fn narrowing_viewport_moves_focus_before_hiding_navigation() -> Result<()> {
     let h = TestHarness::start().await?;
-    let mut console = h
-        .page
-        .event_listener::<EventConsoleApiCalled>()
-        .await
-        .map_err(Error::Cdp)?;
-    let mut exceptions = h
-        .page
-        .event_listener::<EventExceptionThrown>()
-        .await
-        .map_err(Error::Cdp)?;
 
     h.goto("/quiz").await?;
     h.wait_for_selector("#tab-quiz", TIMEOUT).await?;
@@ -218,13 +167,24 @@ async fn narrowing_viewport_moves_focus_before_hiding_navigation() -> Result<()>
     // Shrinking from the desktop layout hides the persistent sidebar. The
     // focus must move to the mobile nav toggle before aria-hidden/inert is
     // applied; otherwise Chromium warns about hiding the focused button.
+    // An in-page interval marker records the moment focus lands on
+    // #nav-toggle; waiting for that element is the state-based wait that
+    // replaces the old fixed sleep.
+    h.eval::<bool>(
+        "(() => { const iv = setInterval(() => { \
+         if (document.activeElement && document.activeElement.id === 'nav-toggle') { \
+         clearInterval(iv); const d = document.createElement('div'); \
+         d.id = 'e2e-focus-moved'; document.body.appendChild(d); } }, 10); return true; })()",
+    )
+    .await?;
     h.set_viewport(390, 844).await?;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.wait_for_selector("#e2e-focus-moved", TIMEOUT).await?;
 
-    let messages = drain_console(&mut console, &mut exceptions).await;
+    h.console_barrier().await?;
+    let messages = h.console_messages();
     if messages
         .iter()
-        .any(|message| message.contains("aria-hidden") && message.contains("retained focus"))
+        .any(|m| m.text.contains("aria-hidden") && m.text.contains("retained focus"))
     {
         return Err(Error::message(format!(
             "narrowing the viewport emitted an aria-hidden focus warning: {messages:?}"
@@ -238,5 +198,5 @@ async fn narrowing_viewport_moves_focus_before_hiding_navigation() -> Result<()>
         )));
     }
 
-    Ok(())
+    h.assert_no_console_problems().await
 }
