@@ -55,39 +55,51 @@ run = '''
 cargo build --release --workspace
 '''
 
-# Static checks + tests for the root workspace, plus the leptos host-target
-# ssr test. `rust-gate` stays Chrome-free.
+# Static checks + tests for the root workspace. `rust-gate` stays
+# Chrome-free; the leptos ssr tests live in `web-gate` (not duplicated here).
+# Fail-fast order: cheapest zero-compile checks first.
 [tasks.rust-gate]
-description = "Root workspace checks plus the leptos host-target ssr test"
+description = "Root workspace checks (machete, deny, mutants-check, script tests, clippy, nextest)"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo clippy --workspace --all-targets -- -D warnings
-cargo nextest run --workspace
-# Unused-dependency check. The leptos frontend is a detached cargo workspace,
-# so it needs its own machete run in a subshell.
+# (1) Unused-dependency check. The leptos frontend is a detached cargo
+# workspace, so it needs its own machete run in a subshell.
 cargo machete
 if [[ -d frontends/leptos ]]; then
     (cd frontends/leptos && cargo machete)
 else
     echo "frontends/leptos not present yet, skipping machete there"
 fi
+# (2) Dependency policy in both workspaces.
 cargo deny check
-cargo nextest run --manifest-path frontends/leptos/Cargo.toml --no-default-features --features ssr
+if [[ -d frontends/leptos ]]; then
+    (cd frontends/leptos && cargo deny check)
+else
+    echo "frontends/leptos not present yet, skipping deny check there"
+fi
+# (3) Mutation-registry hygiene: every exclude_re pattern must still match.
+scripts/mutants-check
+# (4) Script unit tests (scripts/reap-targets, e2e-threads, mutants-check).
+python3 -m unittest discover -s scripts/tests
+# (5) Root workspace clippy, then (6) root workspace nextest.
+cargo clippy --workspace --all-targets -- -D warnings
+cargo nextest run --workspace
 '''
 
-# Leptos bundle build plus its host-target ssr test, clippy on both
-# frontend build targets (ssr host + csr wasm) and the wasm size budget.
+# Leptos checks in fail-fast order: clippy on both frontend targets first
+# (cheap, catches lint failures before the slow builds), then the ssr host
+# tests, then the trunk wasm bundle and its size budget.
 [tasks.web-gate]
-description = "Leptos bundle build, ssr tests, wasm clippy, size budget"
+description = "Web fail-fast: wasm+ssr clippy, ssr tests, trunk build, size budget"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
+cargo clippy --manifest-path frontends/leptos/Cargo.toml --all-targets --target wasm32-unknown-unknown -- -D warnings
+cargo clippy --manifest-path frontends/leptos/Cargo.toml --no-default-features --features ssr --all-targets -- -D warnings
+cargo nextest run --manifest-path frontends/leptos/Cargo.toml --no-default-features --features ssr
 (cd frontends/leptos && env -u NO_COLOR trunk build)
 mise run wasm-size-check
-cargo nextest run --manifest-path frontends/leptos/Cargo.toml --no-default-features --features ssr
-cargo clippy --manifest-path frontends/leptos/Cargo.toml --no-default-features --features ssr --all-targets -- -D warnings
-cargo clippy --manifest-path frontends/leptos/Cargo.toml --all-targets --target wasm32-unknown-unknown -- -D warnings
 '''
 
 [tasks.wasm-size-check]
@@ -203,7 +215,10 @@ description = "Browser e2e against the real binary (accepts optional nextest arg
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo nextest run --run-ignored ignored-only -p flasher-e2e --test-threads 4 "$@"
+# Prebuild the server once; the harness reuses it instead of rebuilding per test.
+cargo build -p flasher-server
+export FLASHER_E2E_SERVER_BIN="$PWD/target/debug/flasher"
+cargo nextest run --run-ignored ignored-only -p flasher-e2e --test-threads "$(scripts/e2e-threads)" "$@"
 '''
 
 [tasks.screenshots]
@@ -211,7 +226,9 @@ description = "Capture the app screens into test-output/screenshots"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo nextest run --run-ignored ignored-only -p flasher-e2e --test-threads 4 -- screenshots
+cargo build -p flasher-server
+export FLASHER_E2E_SERVER_BIN="$PWD/target/debug/flasher"
+cargo nextest run --run-ignored ignored-only -p flasher-e2e --test-threads "$(scripts/e2e-threads)" -- screenshots
 '''
 
 # Targeted mutation testing for one crate (optionally one file).
@@ -245,6 +262,42 @@ scripts/mutants-guard
 systemd-run --user --scope -p MemoryMax=20G -p MemorySwapMax=0 -p OOMPolicy=continue \
     cargo mutants --workspace --cap-lints=true --in-place
 '''
+
+# Mutation testing for the detached leptos workspace (optionally one file),
+# on the host-target ssr test build only. UI behaviour belongs in browser e2e.
+[tasks.mutants-web]
+description = "Mutation testing for the detached leptos workspace"
+usage = '''
+arg "[file]" help="Optional single source file within frontends/leptos"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+scripts/mutants-guard
+args=(--manifest-path frontends/leptos/Cargo.toml --no-default-features --features ssr \
+    --cap-lints=true --in-place)
+if [[ -n "${usage_file:-}" ]]; then
+    args+=(--file "${usage_file}")
+fi
+cargo mutants "${args[@]}"
+'''
+
+# Registry hygiene: every exclude_re pattern must still match a listed
+# mutant, so dead exclusions fail in the gate instead of rotting silently.
+[tasks.mutants-check]
+description = "Verify every mutant exclusion regex matches at least one listed mutant"
+run = "scripts/mutants-check"
+
+[tasks.doctor]
+description = "Check machine health: git SHA, mise pins, Chromium, disk and worktrees"
+run = "scripts/doctor"
+
+# Stale linked-worktree target, gate-log, and primary target-cache audit.
+# Dry-run by default; pass `-- --apply` (and optionally `--prune-logs` or
+# `--prune-cache`) to actually remove eligible entries.
+[tasks.reap-targets]
+description = "Audit (dry-run) or reclaim stale worktree targets, old gate logs, and stale target cache"
+run = "scripts/reap-targets"
 
 [tasks.install-hooks]
 description = "Install git hooks (worktree-aware)"

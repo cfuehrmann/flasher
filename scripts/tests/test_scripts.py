@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""Unit/integration tests for the scripts/ helpers (stdlib unittest only).
+
+Covers scripts/reap-targets (dry-run, lock fail-closed, symlink refusal,
+legacy + generation-aware cache audit, gate-latest protection),
+scripts/e2e-threads (clamping + FLASHER_E2E_THREADS override), and
+scripts/mutants-check (live / dead / invalid patterns).
+"""
+
+import fcntl
+import importlib.machinery
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+SCRIPTS = Path(__file__).resolve().parent.parent
+DAY = 86400.0
+
+
+def load_module(name, filename):
+    loader = importlib.machinery.SourceFileLoader(name, str(SCRIPTS / filename))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+reap = load_module("reap_targets", "reap-targets")
+mutants_check = load_module("mutants_check", "mutants-check")
+
+
+def set_mtime_tree(root: Path, when: float) -> None:
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            p = Path(dirpath) / name
+            if not p.is_symlink():
+                os.utime(p, (when, when))
+        os.utime(dirpath, (when, when))
+
+
+def make_file(path: Path, content=b"x") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    return path
+
+
+def entries_for(cats, category):
+    return [entry for _prof, entry, _sz in cats[category]]
+
+
+class ReapCacheAuditTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "target"
+        self.prof = self.root / "debug"
+        (self.prof / "build").mkdir(parents=True)
+        self.now = time.time()
+
+    def audit(self, age_days=7):
+        return reap.audit_primary_cache(self.root, age_days, self.now)
+
+    def test_legacy_layout_requires_nested_1100_layout(self):
+        deps = make_file(self.prof / "deps" / "libfoo.rlib")
+        set_mtime_tree(self.prof / "deps", self.now - 30 * DAY)
+        cats = self.audit()
+        self.assertEqual(entries_for(cats, "legacy_deps_fingerprint"), [])
+        # Add nested 1.100 layout: <crate>/<16hex>
+        nested = make_file(
+            self.prof / "build" / "somecrate" / "0123456789abcdef" / "out.txt"
+        )
+        set_mtime_tree(self.prof / "build" / "somecrate", self.now - 1 * DAY)
+        cats = self.audit()
+        self.assertIn(self.prof / "deps", entries_for(cats, "legacy_deps_fingerprint"))
+        self.assertTrue(deps.exists())
+        self.assertTrue(nested.exists())
+
+    def test_legacy_layout_requires_age(self):
+        make_file(self.prof / "deps" / "libfoo.rlib")
+        make_file(self.prof / "build" / "somecrate" / "0123456789abcdef" / "out.txt")
+        set_mtime_tree(self.prof / "deps", self.now - 1 * DAY)
+        set_mtime_tree(self.prof / "build" / "somecrate", self.now)
+        cats = self.audit()
+        self.assertEqual(entries_for(cats, "legacy_deps_fingerprint"), [])
+
+    def test_legacy_flat_build_requires_nested_layout(self):
+        flat = self.prof / "build" / "somecrate-0123456789abcdef"
+        make_file(flat / "out.txt")
+        set_mtime_tree(flat, self.now - 30 * DAY)
+        cats = self.audit()
+        self.assertEqual(entries_for(cats, "legacy_flat_build"), [])
+        make_file(self.prof / "build" / "othercrate" / "aaaaaaaaaaaaaaaa" / "o.txt")
+        set_mtime_tree(self.prof / "build" / "othercrate", self.now - 1 * DAY)
+        cats = self.audit()
+        self.assertIn(flat, entries_for(cats, "legacy_flat_build"))
+
+    def test_generation_aware_preserves_same_generation_and_prunes_older(self):
+        base = self.prof / "build" / "somecrate"
+        newest = make_file(base / "1111111111111111" / "out.txt")
+        same_gen = make_file(base / "2222222222222222" / "out.txt")
+        older_gen = make_file(base / "3333333333333333" / "out.txt")
+        set_mtime_tree(base / "1111111111111111", self.now - 20 * DAY)
+        set_mtime_tree(base / "2222222222222222", self.now - 21 * DAY)
+        set_mtime_tree(base / "3333333333333333", self.now - 30 * DAY)
+        cats = self.audit()
+        pruned = entries_for(cats, "superseded_build_hashes")
+        self.assertIn(base / "3333333333333333", pruned)
+        self.assertNotIn(base / "1111111111111111", pruned)
+        self.assertNotIn(base / "2222222222222222", pruned)
+        for p in (newest, same_gen, older_gen):
+            self.assertTrue(p.exists())
+
+    def test_symlink_entries_are_never_candidates(self):
+        outside = make_file(Path(self.tmp.name) / "outside" / "keep.txt")
+        set_mtime_tree(Path(self.tmp.name) / "outside", self.now - 30 * DAY)
+        link = self.prof / "build" / "somecrate-0123456789abcdef"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(Path(self.tmp.name) / "outside", link)
+        make_file(self.prof / "build" / "othercrate" / "aaaaaaaaaaaaaaaa" / "o.txt")
+        set_mtime_tree(self.prof / "build" / "othercrate", self.now - 1 * DAY)
+        cats = self.audit()
+        self.assertEqual(entries_for(cats, "legacy_flat_build"), [])
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(outside.exists())
+
+    def test_symlinked_target_root_is_ignored(self):
+        real = Path(self.tmp.name) / "real-target"
+        make_file(real / "debug" / "deps" / "x.rlib")
+        link_root = Path(self.tmp.name) / "link-target"
+        os.symlink(real, link_root)
+        cats = reap.audit_primary_cache(link_root, 7, self.now)
+        for items in cats.values():
+            self.assertEqual(items, [])
+
+
+def run_git(cwd, *args):
+    subprocess.run(["git", *args], cwd=cwd, check=True,
+                   capture_output=True, text=True)
+
+
+class ReapIntegrationTests(unittest.TestCase):
+    """Drive the real scripts/reap-targets CLI in a throwaway git repo."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name) / "repo"
+        (self.repo / "scripts").mkdir(parents=True)
+        shutil.copy2(SCRIPTS / "reap-targets", self.repo / "scripts" / "reap-targets")
+        os.chmod(self.repo / "scripts" / "reap-targets", 0o755)
+        run_git(self.repo, "init", "-q", "-b", "master")
+        run_git(self.repo, "config", "user.email", "test@example.invalid")
+        run_git(self.repo, "config", "user.name", "Test")
+        (self.repo / "README").write_text("x\n")
+        (self.repo / ".gitignore").write_text(
+            "/target/\n/frontends/leptos/target/\n"
+        )
+        run_git(self.repo, "add", ".")
+        run_git(self.repo, "commit", "-qm", "init")
+        self.now = time.time()
+
+    def run_reap(self, *args):
+        return subprocess.run(
+            [str(self.repo / "scripts" / "reap-targets"), *args],
+            cwd=self.repo, capture_output=True, text=True,
+        )
+
+    def make_cache_entry(self):
+        prof = self.repo / "target" / "debug"
+        nested = prof / "build" / "somecrate" / "0123456789abcdef"
+        make_file(nested / "out.txt")
+        deps = prof / "deps"
+        victim = make_file(deps / "libfoo.rlib")
+        set_mtime_tree(deps, self.now - 30 * DAY)
+        set_mtime_tree(prof / "build" / "somecrate", self.now - 1 * DAY)
+        return prof, victim
+
+    def test_dry_run_makes_no_deletions(self):
+        _prof, victim = self.make_cache_entry()
+        log = make_file(self.repo / "test-output" / "gate-20000101-000000.log", b"log")
+        result = self.run_reap("--prune-cache", "--prune-logs", "--max-logs", "0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(victim.exists())
+        self.assertTrue(log.exists())
+
+    def test_lock_held_skips_profile_fail_closed(self):
+        prof, victim = self.make_cache_entry()
+        lock = self.repo / "target" / ".cargo-lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.touch()
+        fd = os.open(str(lock), os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = self.run_reap("--apply", "--prune-cache")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Cargo lock busy", result.stderr)
+        self.assertTrue(victim.exists())
+        self.assertTrue(prof.exists())
+
+    def make_linked_stale_worktree(self):
+        """Linked worktree whose clean HEAD is an ancestor of origin/master."""
+        wt = Path(self.tmp.name) / "wt"
+        run_git(self.repo, "worktree", "add", "-q", "-b", "old", str(wt), "HEAD")
+        (self.repo / "README").write_text("y\n")
+        run_git(self.repo, "add", "README")
+        run_git(self.repo, "commit", "-qm", "advance")
+        run_git(self.repo, "update-ref", "refs/remotes/origin/master", "HEAD")
+        target = wt / "target"
+        make_file(target / "debug" / "artifact.bin")
+        return wt, target
+
+    def assert_linked_target_lock_skips(self, lock_rel):
+        wt, target = self.make_linked_stale_worktree()
+        lock = target / lock_rel
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.touch()
+        fd = os.open(str(lock), os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        dry = self.run_reap()
+        self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+        self.assertIn("verdict: ELIGIBLE", dry.stdout)
+
+        result = self.run_reap("--apply")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Cargo/Trunk lock busy or unreadable", result.stderr)
+        self.assertIn(str(target), result.stderr)
+        self.assertTrue(target.exists())
+        self.assertTrue(lock.exists())
+        self.assertTrue(wt.exists())
+
+    def test_linked_target_locked_profile_lock_is_skipped(self):
+        self.assert_linked_target_lock_skips("debug/.cargo-lock")
+
+    def test_linked_target_locked_root_lock_is_skipped(self):
+        self.assert_linked_target_lock_skips(".cargo-lock")
+
+    def test_apply_prunes_stale_cache_and_preserves_symlink_target(self):
+        _prof, victim = self.make_cache_entry()
+        outside = make_file(Path(self.tmp.name) / "outside" / "keep.txt")
+        set_mtime_tree(Path(self.tmp.name) / "outside", self.now - 30 * DAY)
+        link = self.repo / "target" / "debug" / "build" / "flatcrate-0123456789abcdef"
+        os.symlink(Path(self.tmp.name) / "outside", link)
+        result = self.run_reap("--apply", "--prune-cache")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(victim.exists())
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(outside.exists())
+
+    def test_gate_latest_log_target_is_protected(self):
+        out = self.repo / "test-output"
+        out.mkdir(parents=True)
+        oldest = make_file(out / "gate-20000101-000000.log", b"oldest")
+        middle = make_file(out / "gate-20000102-000000.log", b"middle")
+        newest = make_file(out / "gate-20000103-000000.log", b"newest")
+        for p, age in ((oldest, 30), (middle, 20), (newest, 10)):
+            t = self.now - age * DAY
+            os.utime(p, (t, t))
+        os.symlink(oldest.name, out / "gate-latest.log")
+        result = self.run_reap("--apply", "--prune-logs", "--max-logs", "1")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # gate-latest.log points at `oldest`: protected even though it is
+        # beyond the keep limit. `middle` is pruned, `newest` kept.
+        self.assertTrue(oldest.exists())
+        self.assertTrue(newest.exists())
+        self.assertFalse(middle.exists())
+        self.assertTrue((out / "gate-latest.log").is_symlink())
+
+
+class DoctorTests(unittest.TestCase):
+    """Drive scripts/doctor with fake same-path binaries and mise pins."""
+
+    PINS = """\
+aqua:EmbarkStudios/cargo-deny          0.22.3
+aqua:bnjbvr/cargo-machete              0.10.1
+aqua:nextest-rs/nextest/cargo-nextest  0.9.151
+github:sourcefrog/cargo-mutants        27.1.0
+github:trunk-rs/trunk                  0.22.2
+rust                                   1.100.1
+"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.repo = root / "repo"
+        self.bin = root / "bin"
+        self.repo.mkdir()
+        self.bin.mkdir()
+        run_git(self.repo, "init", "-q", "-b", "master")
+        run_git(self.repo, "config", "user.email", "test@example.invalid")
+        run_git(self.repo, "config", "user.name", "Test")
+        (self.repo / "README").write_text("x\n")
+        run_git(self.repo, "add", ".")
+        run_git(self.repo, "commit", "-qm", "init")
+
+        self.write_tool(
+            "mise",
+            """#!/usr/bin/env bash
+set -euo pipefail
+bin_dir=$(cd "$(dirname "$0")" && pwd)
+case "${1:-}" in
+    ls) cat "$bin_dir/pins.txt" ;;
+    which) echo "$bin_dir/${2:?}" ;;
+    *) exit 1 ;;
+esac
+""",
+        )
+        (self.bin / "pins.txt").write_text(self.PINS)
+        self.set_cargo_version("1.100.1")
+        self.write_tool("trunk", "#!/usr/bin/env bash\necho 'trunk 0.22.2 (fake)'\n")
+        self.write_tool(
+            "cargo-nextest",
+            "#!/usr/bin/env bash\necho 'cargo-nextest 0.9.151 (fake)'\n",
+        )
+        self.write_tool(
+            "cargo-machete",
+            "#!/usr/bin/env bash\necho 'cargo-machete 0.10.1 (fake)'\n",
+        )
+        self.write_tool(
+            "cargo-deny",
+            "#!/usr/bin/env bash\necho 'cargo-deny 0.22.3 (fake)'\n",
+        )
+        self.write_tool(
+            "cargo-mutants",
+            "#!/usr/bin/env bash\necho 'cargo-mutants 27.1.0 (fake)'\n",
+        )
+
+    def write_tool(self, name, body):
+        path = self.bin / name
+        path.write_text(body)
+        path.chmod(0o755)
+        return path
+
+    def set_cargo_version(self, version):
+        self.write_tool(
+            "cargo",
+            f"""#!/usr/bin/env bash
+if [[ "${{1:-}}" == "mutants" ]]; then
+    echo "cargo-mutants 27.1.0 (fake)"
+else
+    echo "cargo {version} (fake)"
+fi
+""",
+        )
+
+    def set_cargo_probe_failure(self):
+        self.write_tool(
+            "cargo",
+            """#!/usr/bin/env bash
+if [[ "${1:-}" == "mutants" ]]; then
+    echo "cargo-mutants 27.1.0 (fake)"
+    exit 0
+fi
+exit 1
+""",
+        )
+
+    def run_doctor(self):
+        env = dict(os.environ)
+        env["PATH"] = f"{self.bin}:{env['PATH']}"
+        return subprocess.run(
+            [str(SCRIPTS / "doctor")],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+    def test_same_path_matching_version_passes(self):
+        result = self.run_doctor()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("doctor: PASS", result.stdout)
+
+    def test_same_path_wrong_version_fails(self):
+        self.set_cargo_version("9.9.9")
+        result = self.run_doctor()
+        combined = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, combined)
+        self.assertIn("cargo:", result.stderr)
+        self.assertIn("9.9.9", result.stderr)
+        self.assertIn("pin '1.100.1'", result.stderr)
+        self.assertIn("doctor: FAIL", result.stderr)
+
+    def test_same_path_failed_version_probe_fails(self):
+        self.set_cargo_probe_failure()
+        result = self.run_doctor()
+        combined = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, combined)
+        self.assertIn("cargo: version probe failed", result.stderr)
+        self.assertIn("pin '1.100.1'", result.stderr)
+        self.assertIn("doctor: FAIL", result.stderr)
+
+    def test_same_path_nonzero_probe_with_matching_version_fails(self):
+        self.write_tool(
+            "cargo",
+            """#!/usr/bin/env bash
+if [[ "${1:-}" == "mutants" ]]; then
+    echo "cargo-mutants 27.1.0 (fake)"
+    exit 0
+fi
+echo "cargo 1.100.1 (fake)"
+exit 1
+""",
+        )
+        result = self.run_doctor()
+        combined = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, combined)
+        self.assertIn("cargo: version probe failed", result.stderr)
+        self.assertIn("exit 1", result.stderr)
+        self.assertIn("pin '1.100.1'", result.stderr)
+        self.assertIn("doctor: FAIL", result.stderr)
+
+
+class E2eThreadsTests(unittest.TestCase):
+    def run_threads(self, threads_env=None, cpus=None):
+        env = dict(os.environ)
+        env.pop("FLASHER_E2E_THREADS", None)
+        tmp = None
+        if cpus is not None:
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            stub = Path(tmp.name) / "nproc"
+            stub.write_text(f"#!/bin/sh\necho {cpus}\n")
+            stub.chmod(0o755)
+            env["PATH"] = f"{tmp.name}:{env['PATH']}"
+        if threads_env is not None:
+            env["FLASHER_E2E_THREADS"] = threads_env
+        return subprocess.run(
+            [str(SCRIPTS / "e2e-threads")], capture_output=True, text=True, env=env
+        )
+
+    def test_default_clamping(self):
+        for cpus, expected in ((1, "4"), (3, "4"), (6, "4"), (8, "5"),
+                               (12, "8"), (16, "8"), (32, "8")):
+            result = self.run_threads(cpus=cpus)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), expected, f"cpus={cpus}")
+
+    def test_valid_override_wins(self):
+        result = self.run_threads(threads_env="7", cpus=2)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "7")
+
+    def test_invalid_override_exits_2(self):
+        for bad in ("0", "-1", "abc", "1.5", " 3", "3 "):
+            result = self.run_threads(threads_env=bad)
+            self.assertEqual(result.returncode, 2, f"value={bad!r}: {result.stdout}")
+            self.assertIn("invalid FLASHER_E2E_THREADS", result.stderr)
+
+
+class MutantsCheckTests(unittest.TestCase):
+    LINES = [
+        "src/main.rs:10:5: replace > with == in main",
+        "src/markdown.rs:32:9: replace | with ^ in render_html",
+        "src/groom.rs:20:1: replace foo -> Bar with ()",
+    ]
+
+    def test_live_pattern_passes(self):
+        ok = mutants_check.check_registry(
+            "test", [r"replace > with == in main"], self.LINES)
+        self.assertTrue(ok)
+
+    def test_dead_pattern_fails(self):
+        ok = mutants_check.check_registry(
+            "test", [r"replace nonexistent_operator in nowhere"], self.LINES)
+        self.assertFalse(ok)
+
+    def test_invalid_regex_fails(self):
+        ok = mutants_check.check_registry(
+            "test", ["replace (unclosed in main"], self.LINES)
+        self.assertFalse(ok)
+
+    def test_mixed_live_and_dead_fails(self):
+        ok = mutants_check.check_registry(
+            "test",
+            [r"in main", r"dead_pattern_xyz"],
+            self.LINES,
+        )
+        self.assertFalse(ok)
+
+
+if __name__ == "__main__":
+    unittest.main()

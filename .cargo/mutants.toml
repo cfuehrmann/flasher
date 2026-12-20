@@ -9,11 +9,11 @@ exclude_re = [
     # flasher-server main(): process bootstrap (tracing init, env config,
     # DB connect, bind, serve). Not unit-testable in-process; verified by
     # the e2e suite booting the real server binary (mise run gate).
-    "replace main -> Result",
+    "crates/flasher-server/src/main\\.rs:\\d+:\\d+: replace main -> Result",
     # flasher-server main() `if swept > 0`: the comparison only decides
     # whether the informational startup log line "deleted N expired
     # sessions" is emitted; no behavior depends on it.
-    "replace > with == in main",
-    "replace > with < in main",
-    "replace > with >= in main",
+    "crates/flasher-server/src/main\\.rs:\\d+:\\d+: replace > with == in main",
+    "crates/flasher-server/src/main\\.rs:\\d+:\\d+: replace > with < in main",
+    "crates/flasher-server/src/main\\.rs:\\d+:\\d+: replace > with >= in main",
 ]
