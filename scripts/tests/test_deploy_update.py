@@ -10,6 +10,7 @@ binaries moved, and both health-gate endpoints (/api/health and /).
 import http.server
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -59,11 +60,15 @@ class FlasherHTTPServer:
         self.health_status = 200
         self.root_status = 200
         self.root_override = None
+        self.health_requests = 0
+        self.health_requested = threading.Event()
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 if self.path == "/api/health":
+                    outer.health_requests += 1
+                    outer.health_requested.set()
                     status = outer.health_status
                     body = b'{"status":"ok"}'
                 elif self.path == "/":
@@ -164,7 +169,7 @@ class DeployUpdateTests(unittest.TestCase):
         lines = self.systemctl_log.read_text().splitlines()
         return [line for line in lines if line == "restart flasher"]
 
-    def run_update(self, artifact, server, extra_env=None, path_prefix=None):
+    def update_env(self, server, extra_env=None, path_prefix=None):
         env = {
             key: value for key, value in os.environ.items()
             if not key.startswith("FLASHER_")
@@ -187,6 +192,10 @@ class DeployUpdateTests(unittest.TestCase):
             env.update(extra_env)
         if path_prefix:
             env["PATH"] = f"{path_prefix}:{env['PATH']}"
+        return env
+
+    def run_update(self, artifact, server, extra_env=None, path_prefix=None):
+        env = self.update_env(server, extra_env, path_prefix)
         return subprocess.run(
             ["bash", str(UPDATE_SH), "--artifact", str(artifact)],
             capture_output=True,
@@ -284,6 +293,91 @@ class DeployUpdateTests(unittest.TestCase):
         self.assertIn("did not become healthy", result.stderr)
         self.assert_release("v1", "ONE")
         self.assertEqual(len(self.systemctl_restarts()), 2)
+
+    def test_rollback_removes_new_flasher_migrate_when_absent_before(self):
+        (self.app / "flasher-migrate").unlink()
+        artifact = self.build_artifact("v2", "TWO")
+        with FlasherHTTPServer(self.app) as server:
+            server.health_status = 500
+            result = self.run_update(artifact, server)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rolling back", result.stderr)
+        self.assertIn("v1 flasher", self.read(self.app / "flasher"))
+        self.assertFalse((self.app / "flasher-migrate").exists())
+        self.assertIn("ONE", self.read(self.app / "dist" / "index.html"))
+        self.assertEqual(len(self.systemctl_restarts()), 2)
+
+    def test_rollback_removes_new_dist_when_absent_before(self):
+        shutil.rmtree(self.app / "dist")
+        artifact = self.build_artifact("v2", "TWO")
+        with FlasherHTTPServer(self.app) as server:
+            server.health_status = 500
+            result = self.run_update(artifact, server)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("rolling back", result.stderr)
+        self.assertIn("v1 flasher", self.read(self.app / "flasher"))
+        self.assertIn("v1 flasher-migrate", self.read(self.app / "flasher-migrate"))
+        self.assertFalse((self.app / "dist").exists())
+        self.assertFalse((self.app / "dist.old").exists())
+        self.assertEqual(len(self.systemctl_restarts()), 2)
+
+    def test_first_ever_deploy_failure_removes_all_installed_files(self):
+        for name in ("flasher", "flasher-migrate"):
+            (self.app / name).unlink()
+        shutil.rmtree(self.app / "dist")
+        artifact = self.build_artifact("v2", "TWO")
+        with FlasherHTTPServer(self.app) as server:
+            server.health_status = 500
+            result = self.run_update(artifact, server)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("first deploy", result.stderr)
+        self.assertFalse((self.app / "flasher").exists())
+        self.assertFalse((self.app / "flasher-migrate").exists())
+        self.assertFalse((self.app / "dist").exists())
+        self.assertFalse((self.app / ".prev").exists())
+        self.assertEqual(
+            [path for path in self.app.rglob("*") if path.is_file()], []
+        )
+        # Only the deploy restart happened; rollback had no previous binary.
+        self.assertEqual(len(self.systemctl_restarts()), 1)
+
+    def test_sigterm_during_health_wait_rolls_back_and_cleans_temp(self):
+        artifact = self.build_artifact("v2", "TWO")
+        tmpdir = self.root / "updater-tmp"
+        tmpdir.mkdir()
+        with FlasherHTTPServer(self.app) as server:
+            server.health_status = 500
+            env = self.update_env(
+                server,
+                extra_env={
+                    "FLASHER_HEALTH_ATTEMPTS": "30",
+                    "FLASHER_HEALTH_INTERVAL": "1",
+                    "TMPDIR": str(tmpdir),
+                },
+            )
+            proc = subprocess.Popen(
+                ["bash", str(UPDATE_SH), "--artifact", str(artifact)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            try:
+                self.assertTrue(
+                    server.health_requested.wait(timeout=10),
+                    "updater never reached the health gate",
+                )
+                proc.send_signal(signal.SIGTERM)
+                stdout, stderr = proc.communicate(timeout=30)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=10)
+        self.assertEqual(proc.returncode, 143, stdout + stderr)
+        self.assertIn("rolling back", stderr)
+        self.assert_release("v1", "ONE")
+        self.assertEqual(len(self.systemctl_restarts()), 2)
+        self.assertEqual(list(tmpdir.iterdir()), [])
 
 
 if __name__ == "__main__":

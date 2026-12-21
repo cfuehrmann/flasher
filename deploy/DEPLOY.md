@@ -178,6 +178,21 @@ deploy/build-artifact.sh --ship        # build here, scp, install, restart, veri
 Deploying needs the server's sudo password once (`--ship` opens an interactive
 session for that step), because the updater installs root-owned binaries.
 
+### Updating the updater
+
+`deploy/build-artifact.sh --ship` uploads only the artifact and runs the
+**already-installed** `/opt/flasher/update.sh` on the server; it does not ship
+`deploy/update.sh`. Whenever `deploy/update.sh` itself changes in git, refresh
+the installed copy explicitly before running `--ship`:
+
+```sh
+scp deploy/update.sh hetzner-wg:/tmp/update.sh && ssh -t hetzner-wg 'sudo install -m 755 /tmp/update.sh /opt/flasher/update.sh && rm -f /tmp/update.sh'
+```
+
+The fallback source-build path re-execs the pulled checkout's
+`deploy/update.sh` for that run, but the installed copy still needs this
+refresh to persist.
+
 `deploy/build-artifact.sh` runs `deploy/preflight.sh` against the real server
 before shipping — and with `--check` it builds and preflights without
 uploading anything, so the guard itself can be exercised locally:
@@ -215,13 +230,15 @@ reproducible rebuild on a host that does have a toolchain; it is a
 
 `update.sh` is transactional for the binaries and frontend. It snapshots the
 current release into `/opt/flasher/.prev`, then arms an automatic rollback
-trap immediately before touching the live tree. Any failure during the
+handler immediately before touching the live tree. Any failure during the
 binary/dist swap, `systemctl restart flasher`, or the health gate (`GET
 /api/health` must return 200 and `GET /` must return 200 HTML containing the
-Flasher app title) restores the **complete** previous `flasher`,
-`flasher-migrate`, and `dist/` release, restarts the previous service, and
-exits non-zero. A successful health check disarms the trap and removes the
-old `dist.old` copy.
+Flasher app title) — as well as `SIGTERM`, `SIGINT`, or `SIGHUP` — restores
+the **complete** previous `flasher`, `flasher-migrate`, and `dist/` release,
+restarts the previous service, and exits non-zero with the triggering status.
+On a first-ever deploy (no previous `flasher` binary), rollback removes every
+newly installed target instead and skips the service restart. A successful
+health check disarms rollback and removes the old `dist.old` copy.
 
 **Rollback never restores the database automatically.** A new release may
 already have served writes, and silently swapping the database back would
