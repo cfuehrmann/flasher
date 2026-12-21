@@ -67,6 +67,10 @@ case "${1:-} ${2:-}" in
         if [[ -n "${MISE_FMT_TOUCH:-}" && -f "$MISE_FMT_TOUCH" ]]; then
             printf '// fmt\\n' >> "$MISE_FMT_TOUCH"
         fi
+        exit "${MISE_FMT_EXIT:-0}"
+        ;;
+    "run mutants-check")
+        exit "${MISE_MUTANTS_CHECK_EXIT:-0}"
         ;;
     "run gate"|"run rust-gate")
         exit "${MISE_GATE_EXIT:-0}"
@@ -102,45 +106,84 @@ esac
         run_git(self.repo, "add", relpath)
         return path
 
-    def test_docs_only_readme_skips_gate(self):
+    def assert_skips_all_checks(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("docs-only", result.stdout)
+        self.assertEqual(self.mise_calls(), [])
+
+    def test_docs_only_readme_skips_checks(self):
         self.stage_file("README.md", "updated\n")
-        result = self.run_hook()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("docs-only", result.stdout)
-        self.assertEqual(self.mise_calls(), [])
+        self.assert_skips_all_checks(self.run_hook())
 
-    def test_docs_only_docs_dir_skips_gate(self):
+    def test_docs_only_docs_dir_skips_checks(self):
         self.stage_file("docs/foo.md", "updated\n")
-        result = self.run_hook()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("docs-only", result.stdout)
-        self.assertEqual(self.mise_calls(), [])
+        self.assert_skips_all_checks(self.run_hook())
 
-    def test_flasher_types_change_runs_full_gate(self):
+    def test_docs_only_license_skips_checks(self):
+        self.stage_file("LICENSE", "license\n")
+        self.assert_skips_all_checks(self.run_hook())
+
+    def assert_runs_fmt_and_mutants_check_only(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.mise_calls()
+        self.assertIn("run fmt", calls)
+        self.assertIn("run mutants-check", calls)
+        self.assertNotIn("run gate", calls)
+        self.assertNotIn("run rust-gate", calls)
+
+    def test_flasher_types_change_runs_fmt_and_mutants_check(self):
         self.stage_file("crates/flasher-types/src/lib.rs", "pub fn x() {}\n")
-        result = self.run_hook()
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        calls = self.mise_calls()
-        self.assertIn("run fmt", calls)
-        self.assertIn("run gate", calls)
-        self.assertNotIn("run rust-gate", calls)
+        self.assert_runs_fmt_and_mutants_check_only(self.run_hook())
 
-    def test_flasher_server_change_runs_full_gate(self):
+    def test_flasher_server_change_runs_fmt_and_mutants_check(self):
         self.stage_file("crates/flasher-server/src/lib.rs", "pub fn x() {}\n")
+        self.assert_runs_fmt_and_mutants_check_only(self.run_hook())
+
+    def test_script_change_runs_fmt_and_mutants_check(self):
+        self.stage_file("scripts/example.sh", "#!/bin/sh\ntrue\n")
+        self.assert_runs_fmt_and_mutants_check_only(self.run_hook())
+
+    def test_fully_staged_fmt_change_is_restaged(self):
+        rel = "crates/flasher-core/src/lib.rs"
+        path = self.stage_file(rel, "pub fn x() {}\n")
+        result = self.run_hook({"MISE_FMT_TOUCH": str(path)})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("run mutants-check", self.mise_calls())
+        indexed = subprocess.run(
+            ["git", "show", f":{rel}"],
+            cwd=self.repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        self.assertIn("// fmt", indexed)
+
+    def test_deletion_only_still_runs_mutants_check(self):
+        rel = "crates/flasher-core/src/lib.rs"
+        run_git(self.repo, "rm", "-q", rel)
         result = self.run_hook()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = self.mise_calls()
-        self.assertIn("run fmt", calls)
-        self.assertIn("run gate", calls)
+        self.assertNotIn("run fmt", calls)
+        self.assertIn("run mutants-check", calls)
+        self.assertNotIn("run gate", calls)
         self.assertNotIn("run rust-gate", calls)
 
-    def test_gate_failure_propagates(self):
+    def test_mutants_check_failure_propagates(self):
         self.stage_file("crates/flasher-core/src/lib.rs", "pub fn x() {}\n")
-        result = self.run_hook({"MISE_GATE_EXIT": "3"})
+        result = self.run_hook({"MISE_MUTANTS_CHECK_EXIT": "3"})
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("pre-commit: gate FAILED", result.stderr)
+        self.assertIn("pre-commit: mutants-check FAILED", result.stderr)
 
-    def test_commit_only_path_runs_gate_and_sanitizes_mise_env(self):
+    def test_fmt_failure_propagates_without_mutants_check(self):
+        self.stage_file("crates/flasher-core/src/lib.rs", "pub fn x() {}\n")
+        result = self.run_hook({"MISE_FMT_EXIT": "4"})
+        self.assertNotEqual(result.returncode, 0)
+        calls = self.mise_calls()
+        self.assertIn("run fmt", calls)
+        self.assertNotIn("run mutants-check", calls)
+
+    def test_commit_only_path_runs_fmt_and_mutants_check_and_sanitizes_mise_env(self):
         self.stage_file("README.md", "updated\n")
         core_rel = "crates/flasher-core/src/lib.rs"
         core = self.repo / core_rel
@@ -163,7 +206,10 @@ esac
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = self.mise_calls()
-        self.assertIn("run gate", calls)
+        self.assertIn("run fmt", calls)
+        self.assertIn("run mutants-check", calls)
+        self.assertNotIn("run gate", calls)
+        self.assertNotIn("run rust-gate", calls)
         self.assertNotIn("docs-only", result.stdout)
         env_lines = self.mise_env_log.read_text().splitlines()
         self.assertGreaterEqual(len(env_lines), 2)
@@ -191,6 +237,7 @@ esac
         self.assertIn("// fmt", path.read_text())
         self.assertIn(rel, result.stderr)
         self.assertIn("re-commit", result.stderr)
+        self.assertNotIn("run mutants-check", self.mise_calls())
         self.assertNotIn("run gate", self.mise_calls())
 
 
@@ -269,6 +316,18 @@ run = '''{gate_body}'''
         self.assertIn("GATE: FAIL", text)
         self.assertIn("HEAD", text)
         self.assertRegex(text, r"duration \d+s")
+
+    def test_web_gate_starts_with_fmt_check(self):
+        body = self.tasks["web-gate"]["run"]
+        fmt = "cargo fmt --manifest-path frontends/leptos/Cargo.toml -- --check"
+        self.assertIn(fmt, body)
+        self.assertLess(body.index(fmt), body.index("cargo clippy"))
+
+    def test_rust_gate_starts_with_fmt_check(self):
+        body = self.tasks["rust-gate"]["run"]
+        fmt = "cargo fmt --all -- --check"
+        self.assertIn(fmt, body)
+        self.assertLess(body.index(fmt), body.index("cargo machete"))
 
     def test_rust_gate_uses_hide_inclusion_graph_for_both_deny_runs(self):
         body = self.tasks["rust-gate"]["run"]

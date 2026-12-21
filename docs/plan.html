@@ -65,9 +65,11 @@ deleted/simplified, or substantively documented; registry health is gated by <co
 
 <h2 id="gates">4. Quality gates and independent review</h2>
 <ul>
-<li><code>mise run gate</code> before every commit: fail-fast wasm/ssr clippy + ssr tests + Trunk/size, then both
-workspaces' machete/deny + registry/script checks + root clippy/nextest, then browser e2e. Output is teed to
-<code>test-output/gate-latest.log</code>. The pre-commit hook is not bypassed.</li>
+<li><code>mise run gate</code> explicitly before PR/merge for app changes: fail-fast <code>fmt --check</code> in
+<code>web-gate</code>/<code>rust-gate</code>, then wasm/ssr clippy + ssr tests + Trunk/size, both workspaces'
+machete/deny + registry/script checks + root clippy/nextest, then browser e2e. Output is teed to
+<code>test-output/gate-latest.log</code>. <code>scripts/pre-commit</code> runs only fast <code>fmt</code> +
+<code>mutants-check</code> (~1 s; docs-only skips) so commits never double-gate; the hook is not bypassed.</li>
 <li>Workspace rules: <code>unsafe_code = forbid</code>, clippy all + pedantic with zero warnings, no unwrap/expect/panic
 including tests, lean <code>default-features = false</code> dependencies, no npm/CSS framework/router/state manager.</li>
 <li>After each feature/phase, a fresh unprimed reviewer (different model where available) gets only the spec, this lean
@@ -126,6 +128,8 @@ ELF arch/ABI, glibc vs <code>hetzner-wg</code> before shipping.</li>
 <li><b>#158: gate log, hook contract, CSR dep gating.</b> Teed gate log, enforced pre-commit contract, CSR-only frontend deps.</li>
 <li><b>#159: WAL-consistent backup + SIGTERM shutdown.</b> Pre-migration <code>VACUUM INTO</code> backup and graceful server shutdown.</li>
 <li><b>#160: idle target pruning + lean test debuginfo.</b> <code>reap-targets</code> idle cap and <code>[profile.test] debug = "line-tables-only"</code>.</li>
+<li><b>#164: <code>build-artifact.sh --out</code> removal.</b> Dropped the unused artifact output override from the deploy script.</li>
+<li><b>Slim pre-commit hook.</b> <code>scripts/pre-commit</code> now runs only fast <code>fmt</code> + <code>mutants-check</code> (~1 s, docs-only skips); fail-fast <code>fmt --check</code> leads <code>web-gate</code>/<code>rust-gate</code> and <code>mise run gate</code> runs explicitly, so commits never double-gate.</li>
 <li><b>Legacy cleanup (Council Slice 6):</b> removed dead <code>PATCH /api/cards/{id}</code>, stale
 <code>disabled</code>/status-filter comments, and proven zero-reference CSS selectors.</li>
 <li><b>Cutover already landed:</b> single-user registration closure, labels and target-scoped drafts, responsive navigation,
@@ -135,7 +139,7 @@ migration baseline 0005 + 0006, old-stack deletion, and full mutation baseline. 
 
 <h2 id="deferrals">7. Explicit deferrals</h2>
 <ul>
-<li>Open for owner decision: SQLite <code>PRAGMA synchronous</code> (#145) and pre-commit double-gate deduplication.</li>
+<li>Open for owner decision: SQLite <code>PRAGMA synchronous</code> (#145).</li>
 <li>Make screenshot capture wait for asynchronous KaTeX rendering (review round 12).</li>
 <li>Issue #143: CI-built artifacts remain future work; development-machine artifact deployment is current practice.</li>
 </ul>

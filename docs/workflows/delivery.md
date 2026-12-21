@@ -13,8 +13,13 @@ Binding rules live in `AGENTS.md`; this is the procedure.
 3. Run `mise run mutants <crate> [FILE]` or `mise run mutants-web [FILE]` and
    triage per [mutation-triage.md](mutation-triage.md). After registry edits or
    nearby line shifts, run `mise run mutants-check`.
-4. Run `mise run gate`: web, rust, and browser e2e must pass before every commit.
-   Inspect `test-output/gate-latest.log`; use `mise run doctor` for tool issues.
+4. Run `mise run gate` explicitly: web, rust, and browser e2e must pass before
+   PR/merge for app changes. Inspect `test-output/gate-latest.log`; use
+   `mise run doctor` for tool issues. The `scripts/pre-commit` hook runs only
+   fast `fmt` + `mutants-check` (~1 s; docs-only skips), so `git commit` never
+   double-gates. For non-app changes (e.g. shell scripts, docs), run checks
+   proportional to blast radius plus the independent review below instead of
+   the full gate.
 
 ## Visual and performance verification
 
@@ -39,7 +44,9 @@ every page: performance ≥88; accessibility, best practices, SEO 100. Substanti
 ## Commit, PR, and deploy
 
 Mark the lean plan done in one/two lines; older detail belongs in the archive.
-Commit only with a green gate; never bypass the hook or commit `flasher.db`,
+For app changes, commit/PR only with a green explicit `mise run gate`
+(pre-commit itself runs only fast `fmt` + `mutants-check`); never bypass the
+pre-commit hook or skip required verification, and never commit `flasher.db`,
 `backups/`, or `mutants.out*`. Merge with
 `gh pr merge <n> --squash --delete-branch`.
 
