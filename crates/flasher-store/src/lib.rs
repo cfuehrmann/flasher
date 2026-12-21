@@ -231,24 +231,35 @@ impl Store {
     /// Opens (creating if necessary) the database at `path`, creating
     /// missing parent directories, and runs the embedded migrations.
     ///
-    /// If the database file already exists and is non-empty, it is first
-    /// copied to `<db-parent>/backups/<db-name>-<yyyymmdd-hhmmss>.db`
-    /// (UTC) as a safety net in case a migration goes wrong. The copy is
-    /// a plain file copy; with an active WAL writer it is not a
-    /// point-in-time-consistent snapshot. Only the 10 newest backups of
-    /// the database are kept; older ones are deleted.
+    /// The connection is opened first (so `SQLite` recovers any existing
+    /// WAL cleanly). Only when a migration — or the legacy `0001`–`0004`
+    /// squash — is actually pending, and the database file already
+    /// existed and was non-empty, a WAL-consistent online snapshot is
+    /// written via `VACUUM INTO` to
+    /// `<db-parent>/backups/<db-name>-<yyyymmdd-hhmmss>.db` (UTC) as a
+    /// safety net in case a migration goes wrong. The snapshot includes
+    /// every committed WAL frame and is a complete, self-contained
+    /// database file that opens on its own. Routine reconnects of an
+    /// already-current database create no backup and evict none. Only
+    /// the 10 newest backups of the database are kept; older ones are
+    /// deleted.
     ///
     /// # Errors
     /// Returns an error if the directories cannot be created, the backup
-    /// copy fails, the database cannot be opened, or a migration fails.
+    /// fails, the database cannot be opened, or a migration fails.
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref();
+        let existed_nonempty = std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0);
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        backup_before_migration(path)?;
         let options = Self::connect_options().filename(path);
-        Self::finish_connect(options).await
+        let pool = SqlitePoolOptions::new().connect_with(options).await?;
+        if existed_nonempty && migration_work_pending(&pool).await? {
+            backup_before_migration(&pool, path).await?;
+        }
+        run_migrations(&pool).await?;
+        Ok(Self { pool })
     }
 
     /// Opens an in-memory database and runs the embedded migrations.
@@ -274,12 +285,6 @@ impl Store {
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true)
-    }
-
-    async fn finish_connect(options: SqliteConnectOptions) -> Result<Self, Error> {
-        let pool = SqlitePoolOptions::new().connect_with(options).await?;
-        run_migrations(&pool).await?;
-        Ok(Self { pool })
     }
 
     /// The underlying connection pool, e.g. for verification dumps.
@@ -1882,20 +1887,42 @@ fn now_millis() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// Copies an existing non-empty database file to
-/// `<db-parent>/backups/<db-name>-<yyyymmdd-hhmmss>.db` (UTC) before
-/// migrations run. No-op for a missing or empty database (nothing worth
-/// backing up yet). After writing a backup, only the newest
+/// Whether running the embedded migrations would do any work:
+/// either an applied version is missing from the embedded set (the
+/// legacy `0001`–`0004` history awaiting its squash), or an embedded
+/// migration has not been applied yet. A brand-new database (no applied
+/// migrations) counts as pending; the caller additionally gates on the
+/// file having pre-existed non-empty, so fresh databases never trigger
+/// a backup.
+async fn migration_work_pending(pool: &SqlitePool) -> Result<bool, Error> {
+    let migrator = sqlx::migrate!("./migrations");
+    let applied = applied_migrations(pool).await?;
+    if applied.is_empty() {
+        return Ok(true);
+    }
+    if applied
+        .iter()
+        .any(|migration| !migrator.version_exists(migration.version))
+    {
+        return Ok(true);
+    }
+    let applied_versions: Vec<i64> = applied.iter().map(|migration| migration.version).collect();
+    Ok(migrator
+        .iter()
+        .any(|migration| !applied_versions.contains(&migration.version)))
+}
+
+/// Snapshots the open database to
+/// `<db-parent>/backups/<db-name>-<yyyymmdd-hhmmss>.db` (UTC) via
+/// `VACUUM INTO`, before migrations run. `VACUUM INTO` produces a
+/// complete, self-contained, WAL-consistent database file including
+/// all committed WAL frames, and requires a non-existing target; when
+/// the timestamped name is already taken (two backups within the same
+/// second), a `-<n>` suffix is appended so neither backup fails nor
+/// clobbers the other. After writing a backup, only the newest
 /// [`BACKUPS_TO_KEEP`] backups of this database are kept; older ones are
 /// deleted (the timestamped names sort chronologically).
-fn backup_before_migration(path: &Path) -> Result<(), Error> {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        // Not existing yet (or unreadable metadata): nothing to back up.
-        return Ok(());
-    };
-    if metadata.len() == 0 {
-        return Ok(());
-    }
+async fn backup_before_migration(pool: &SqlitePool, path: &Path) -> Result<(), Error> {
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Ok(());
     };
@@ -1908,10 +1935,40 @@ fn backup_before_migration(path: &Path) -> Result<(), Error> {
     let stamp = OffsetDateTime::now_utc()
         .format(BACKUP_TIMESTAMP_FORMAT)
         .map_err(|err| Error::Io(std::io::Error::other(err)))?;
-    let target = backups.join(format!("{name}-{stamp}.db"));
-    std::fs::copy(path, target)?;
-    prune_backups(&backups, &name)
+    for attempt in 0..BACKUP_NAME_ATTEMPTS {
+        let target = if attempt == 0 {
+            backups.join(format!("{name}-{stamp}.db"))
+        } else {
+            backups.join(format!("{name}-{stamp}-{attempt}.db"))
+        };
+        if target.exists() {
+            continue;
+        }
+        let target_name = target.to_string_lossy().into_owned();
+        match sqlx::query("VACUUM INTO ?")
+            .bind(target_name)
+            .execute(pool)
+            .await
+        {
+            Ok(_) => return prune_backups(&backups, &name),
+            Err(err) => {
+                // Remove any partial snapshot so a failed backup never
+                // leaves a truncated database behind, then surface the
+                // error. Same-second name collisions never reach this
+                // branch: the `exists` check above picks the next name.
+                let _removed = std::fs::remove_file(&target);
+                return Err(Error::Sqlx(err));
+            }
+        }
+    }
+    Err(Error::Io(std::io::Error::other(
+        "exhausted backup file name attempts",
+    )))
 }
+
+/// How many candidate file names `VACUUM INTO` may try when the plain
+/// timestamped name is already taken within the same second.
+const BACKUP_NAME_ATTEMPTS: u32 = 100;
 
 /// How many pre-migration backups of a database are kept.
 const BACKUPS_TO_KEEP: usize = 10;

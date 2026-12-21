@@ -21,6 +21,54 @@ fn names(list: &[&str]) -> Vec<String> {
     list.iter().map(|name| (*name).to_owned()).collect()
 }
 
+/// Sorted file names in `<db_dir>/backups` (empty when it does not exist).
+fn backup_names(db_dir: &std::path::Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let backups = db_dir.join("backups");
+    if !backups.exists() {
+        return Ok(Vec::new());
+    }
+    let mut found: Vec<String> = std::fs::read_dir(&backups)?
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    found.sort();
+    Ok(found)
+}
+
+/// The `-wal` sidecar path for a database file.
+fn wal_path(path: &std::path::Path) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{}-wal", path.display()))
+}
+
+/// Opens the database file at `path` alone (no `-wal` sibling needed)
+/// and asserts `PRAGMA integrity_check` returns `ok`.
+async fn assert_integrity_ok(path: &std::path::Path) -> TestResult {
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(options)
+        .await?;
+    let verdict: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(&pool)
+        .await?;
+    pool.close().await;
+    assert_eq!(verdict, "ok", "integrity_check for {}", path.display());
+    Ok(())
+}
+
+/// Rewinds a current-schema store to the exact `0005`-only state:
+/// the `0006` schema effects are undone and its migration row removed,
+/// so the next connect has exactly one migration pending.
+async fn downgrade_to_0005_only(store: &Store) -> TestResult {
+    restore_pre_issue_137_schema(store).await?;
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 6")
+        .execute(store.pool())
+        .await?;
+    Ok(())
+}
+
 fn card(id: &str, prompt: &str, solution: &str, state: CardState, change: i64, next: i64) -> Card {
     Card {
         id: id.to_owned(),
@@ -941,7 +989,7 @@ async fn connect_creates_dirs_and_persists() -> TestResult {
 }
 
 #[tokio::test]
-async fn reconnect_backs_up_existing_database_before_migrations() -> TestResult {
+async fn reconnects_of_current_schema_create_no_backups_and_evict_none() -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("flasher.sqlite");
 
@@ -951,12 +999,51 @@ async fn reconnect_backs_up_existing_database_before_migrations() -> TestResult 
     assert!(!dir.path().join("backups").exists());
     drop(store);
 
-    // Second connect sees a non-empty database and copies it aside.
-    let _store = Store::connect(&path).await?;
-    let backups = std::fs::read_dir(dir.path().join("backups"))?.collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(backups.len(), 1);
-    let name = backups[0].file_name();
-    let name = name.to_str().ok_or("non-UTF-8 backup name")?;
+    // A genuine pre-migration backup from an earlier upgrade exists.
+    let backups = dir.path().join("backups");
+    std::fs::create_dir_all(&backups)?;
+    let genuine = backups.join("flasher.sqlite-20200101-000000.db");
+    std::fs::write(&genuine, b"genuine pre-migration snapshot")?;
+
+    // 12 routine reconnects of the current-schema database must create
+    // no new backup and must not evict the genuine one.
+    for _ in 0..12 {
+        let store = Store::connect(&path).await?;
+        assert!(store.get_user_by_name("alice").await?.is_some());
+        drop(store);
+    }
+    assert_eq!(
+        backup_names(dir.path())?,
+        ["flasher.sqlite-20200101-000000.db"],
+        "routine reconnects created or evicted a backup"
+    );
+    assert_eq!(std::fs::read(&genuine)?, b"genuine pre-migration snapshot");
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_migration_creates_one_integrity_checked_backup() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("flasher.sqlite");
+
+    {
+        let store = Store::connect(&path).await?;
+        store.create_user("alice").await?;
+        downgrade_to_0005_only(&store).await?;
+    }
+
+    // Reconnecting with 0006 pending creates exactly one backup.
+    let store = Store::connect(&path).await?;
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(store.pool())
+            .await?;
+    assert_eq!(versions, [5, 6]);
+    drop(store);
+
+    let found = backup_names(dir.path())?;
+    assert_eq!(found.len(), 1, "backups: {found:?}");
+    let name = &found[0];
     assert!(
         name.starts_with("flasher.sqlite-")
             && std::path::Path::new(name)
@@ -964,7 +1051,145 @@ async fn reconnect_backs_up_existing_database_before_migrations() -> TestResult 
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("db")),
         "unexpected backup name: {name}"
     );
-    assert!(backups[0].metadata()?.len() > 0);
+    // The first-choice name carries no collision suffix: exactly
+    // "flasher.sqlite-" + "yyyymmdd-hhmmss" + ".db".
+    assert_eq!(name.len(), 33, "unexpected backup name form: {name}");
+    assert_eq!(&name[23..24], "-", "unexpected backup name form: {name}");
+    let backup = dir.path().join("backups").join(name);
+    assert!(std::fs::metadata(&backup)?.len() > 0);
+    assert_integrity_ok(&backup).await?;
+
+    // The backup holds the pre-migration (0005-only) state.
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&backup)
+        .create_if_missing(false);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(options)
+        .await?;
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(versions, [5]);
+    let username: String =
+        sqlx::query_scalar("SELECT username FROM users WHERE username = 'alice'")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(username, "alice");
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_database_file_gets_no_backup() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("flasher.sqlite");
+    std::fs::write(&path, b"")?;
+
+    // A pre-existing but empty file is a brand-new database: migrations
+    // run, but there is nothing worth backing up.
+    let store = Store::connect(&path).await?;
+    store.create_user("alice").await?;
+    drop(store);
+    assert!(!dir.path().join("backups").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_backup_surfaces_error_and_leaves_no_partial_snapshot() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("flasher.sqlite");
+    {
+        let store = Store::connect(&path).await?;
+        downgrade_to_0005_only(&store).await?;
+    }
+
+    // A read-only backups directory makes VACUUM INTO fail.
+    let backups = dir.path().join("backups");
+    std::fs::create_dir_all(&backups)?;
+    std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o500))?;
+    let result = Store::connect(&path).await;
+    std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o700))?;
+
+    assert!(
+        matches!(result, Err(Error::Sqlx(_))),
+        "connect must fail when the pre-migration backup cannot be written"
+    );
+    assert_eq!(
+        backup_names(dir.path())?,
+        Vec::<String>::new(),
+        "no partial snapshot may be left behind"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pre_migration_backup_includes_committed_uncheckpointed_wal_frames() -> TestResult {
+    use sqlx::ConnectOptions as _;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("flasher.sqlite");
+
+    {
+        let store = Store::connect(&path).await?;
+        store.create_user("alice").await?;
+        downgrade_to_0005_only(&store).await?;
+    }
+
+    // A second, raw connection commits a row that lives only in the WAL
+    // (no checkpoint: the connection stays open and the WAL is tiny).
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(false)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .foreign_keys(true);
+    let mut wal_connection = options.connect().await?;
+    sqlx::query("INSERT INTO users (username, created_at) VALUES ('walonly', 7000)")
+        .execute(&mut wal_connection)
+        .await?;
+    let wal_len = std::fs::metadata(wal_path(&path))?.len();
+    assert!(wal_len > 0, "committed row must sit in a non-empty -wal");
+
+    // Trigger the pending-migration connect while the WAL connection is
+    // still open, so the row cannot have been checkpointed into the
+    // main file by a clean close.
+    let store = Store::connect(&path).await?;
+    assert!(
+        store.get_user_by_name("walonly").await?.is_some(),
+        "migration connect must see the WAL-committed row"
+    );
+    drop(store);
+    drop(wal_connection);
+
+    // Open the created backup file ALONE: copy its bytes to a fresh
+    // directory with no -wal/-shm siblings, then open that copy.
+    let found = backup_names(dir.path())?;
+    assert_eq!(found.len(), 1, "backups: {found:?}");
+    let isolated_dir = tempfile::tempdir()?;
+    let isolated = isolated_dir.path().join("backup-alone.db");
+    std::fs::copy(dir.path().join("backups").join(&found[0]), &isolated)?;
+    assert!(!wal_path(&isolated).exists());
+    assert_integrity_ok(&isolated).await?;
+
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&isolated)
+        .create_if_missing(false);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(options)
+        .await?;
+    let walonly: Option<String> =
+        sqlx::query_scalar("SELECT username FROM users WHERE username = 'walonly'")
+            .fetch_optional(&pool)
+            .await?;
+    assert_eq!(
+        walonly.as_deref(),
+        Some("walonly"),
+        "WAL-only committed row must be present in the standalone backup"
+    );
+    pool.close().await;
     Ok(())
 }
 
@@ -1040,6 +1265,11 @@ async fn squashes_the_current_legacy_migration_history() -> TestResult {
     }
 
     let store = Store::connect(&path).await?;
+    // The legacy squash counts as pending migration work: exactly one
+    // pre-migration backup must have been taken before it ran.
+    let squash_backups = backup_names(dir.path())?;
+    assert_eq!(squash_backups.len(), 1, "backups: {squash_backups:?}");
+    assert_integrity_ok(&dir.path().join("backups").join(&squash_backups[0])).await?;
     let versions: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
             .fetch_all(store.pool())
@@ -1071,9 +1301,11 @@ async fn squashes_the_current_legacy_migration_history() -> TestResult {
         .await?;
     assert_eq!(revision, 0);
 
-    // A second open must see an already-current 0005+0006 history as-is.
+    // A second open must see an already-current 0005+0006 history as-is,
+    // and must not take another backup.
     drop(store);
     let reopened = Store::connect(&path).await?;
+    assert_eq!(backup_names(dir.path())?.len(), 1);
     assert_eq!(
         reopened
             .get_card_edit_draft(user_id, "c1")
@@ -1553,15 +1785,22 @@ async fn backup_rotation_keeps_only_the_newest_ten() -> TestResult {
     }
     std::fs::write(backups.join("other.db-20200101-000000.db"), b"other")?;
 
-    // Reconnecting writes one fresh backup and prunes the oldest of ours.
+    // A routine reconnect of the current-schema database writes no
+    // backup and prunes nothing.
+    let store = Store::connect(&path).await?;
+    drop(store);
+    let names = backup_names(dir.path())?;
+    assert_eq!(names.len(), 13, "12 stale + the unrelated one: {names:?}");
+
+    // A reconnect with a migration pending writes one fresh backup and
+    // prunes the oldest of ours, keeping the newest ten.
+    {
+        let store = Store::connect(&path).await?;
+        downgrade_to_0005_only(&store).await?;
+    }
     let _store = Store::connect(&path).await?;
-    let mut names: Vec<String> = std::fs::read_dir(&backups)?
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .collect();
-    names.sort();
-    assert_eq!(names.len(), 11, "10 of ours + the unrelated one");
+    let names = backup_names(dir.path())?;
+    assert_eq!(names.len(), 11, "10 of ours + the unrelated one: {names:?}");
     assert_eq!(names[0], "flasher.sqlite-20200101-000003.db");
     assert!(names.iter().any(|n| n == "other.db-20200101-000000.db"));
     assert!(
