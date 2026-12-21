@@ -108,14 +108,64 @@ class ReapCacheAuditTests(unittest.TestCase):
         newest = make_file(base / "1111111111111111" / "out.txt")
         same_gen = make_file(base / "2222222222222222" / "out.txt")
         older_gen = make_file(base / "3333333333333333" / "out.txt")
-        set_mtime_tree(base / "1111111111111111", self.now - 20 * DAY)
-        set_mtime_tree(base / "2222222222222222", self.now - 21 * DAY)
-        set_mtime_tree(base / "3333333333333333", self.now - 30 * DAY)
+        set_mtime_tree(base / "1111111111111111", self.now - 1 * DAY)
+        set_mtime_tree(base / "2222222222222222", self.now - 2 * DAY)
+        set_mtime_tree(base / "3333333333333333", self.now - 20 * DAY)
         cats = self.audit()
         pruned = entries_for(cats, "superseded_build_hashes")
         self.assertIn(base / "3333333333333333", pruned)
         self.assertNotIn(base / "1111111111111111", pruned)
         self.assertNotIn(base / "2222222222222222", pruned)
+        for p in (newest, same_gen, older_gen):
+            self.assertTrue(p.exists())
+
+    def test_idle_generation_prunes_all_older_hashes(self):
+        base = self.prof / "build" / "somecrate"
+        hashes = [f"{i:016x}" for i in range(1, 6)]
+        paths = []
+        for idx, h in enumerate(hashes):
+            paths.append(make_file(base / h / "out.txt"))
+            # Span four hours, all well past the 7-day cutoff.
+            age = 8 * DAY + idx * 3600
+            set_mtime_tree(base / h, self.now - age)
+        cats = self.audit()
+        pruned = entries_for(cats, "superseded_build_hashes")
+        self.assertEqual(
+            pruned, [base / h for h in hashes[1:]]
+        )
+        self.assertNotIn(base / hashes[0], pruned)
+        for p in paths:
+            self.assertTrue(p.exists())
+
+    def test_active_generation_keeps_all_recent_hashes(self):
+        base = self.prof / "build" / "somecrate"
+        hashes = [f"{i + 10:016x}" for i in range(3)]
+        paths = []
+        for h in hashes:
+            paths.append(make_file(base / h / "out.txt"))
+        # Newest 1 day old; older entries around 2 days old.
+        set_mtime_tree(base / hashes[0], self.now - 1 * DAY)
+        set_mtime_tree(base / hashes[1], self.now - 2 * DAY)
+        set_mtime_tree(base / hashes[2], self.now - 2 * DAY - 4 * 3600)
+        cats = self.audit()
+        self.assertEqual(entries_for(cats, "superseded_build_hashes"), [])
+        for p in paths:
+            self.assertTrue(p.exists())
+
+    def test_active_generation_preserves_same_generation_past_cutoff(self):
+        base = self.prof / "build" / "somecrate"
+        newest = make_file(base / "aaaaaaaaaaaaaaaa" / "out.txt")
+        same_gen = make_file(base / "bbbbbbbbbbbbbbbb" / "out.txt")
+        older_gen = make_file(base / "cccccccccccccccc" / "out.txt")
+        # Active crate: newest is fresh, same-gen is older than the cutoff but
+        # within age_secs of newest, older-gen is both past cutoff and older.
+        set_mtime_tree(base / "aaaaaaaaaaaaaaaa", self.now - 1 * DAY)
+        set_mtime_tree(base / "bbbbbbbbbbbbbbbb", self.now - 7.5 * DAY)
+        set_mtime_tree(base / "cccccccccccccccc", self.now - 9 * DAY)
+        cats = self.audit()
+        pruned = entries_for(cats, "superseded_build_hashes")
+        self.assertEqual(pruned, [base / "cccccccccccccccc"])
+        self.assertNotIn(base / "bbbbbbbbbbbbbbbb", pruned)
         for p in (newest, same_gen, older_gen):
             self.assertTrue(p.exists())
 

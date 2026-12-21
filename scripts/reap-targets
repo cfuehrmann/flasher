@@ -26,10 +26,16 @@ Safety rules (all enforced before anything is removed):
         layout is active and every entry inside is older than `--cache-age-days`.
       - Stale `incremental/<prefix>-<hash>` sessions older than `--cache-age-days`
         (always keeping the newest session per crate prefix).
-      - Superseded Cargo 1.100 `build/<crate>/<16hex>` dirs older than
-        `--cache-age-days` AND at least `--cache-age-days` older than that
-        crate's newest hash (preserving every active profile/feature/target
-        hash of the current build generation across idle periods).
+      - Superseded Cargo 1.100 `build/<crate>/<16hex>` dirs:
+          * Active group (`newest_mt > cutoff`): preserve every same-generation
+            hash within `--cache-age-days` of that crate's newest hash (keeping
+            all active profile/feature/target hashes); prune older generations
+            that are both past `--cache-age-days` and at least that much older
+            than the newest hash.
+          * Idle group (`newest_mt <= cutoff`): retain the newest hash and
+            prune every older hash in the group, so crates that stopped
+            building eventually release all superseded generations.
+        The newest hash per crate is ALWAYS retained.
   * Candidate symlinks are never followed or removed; nested symlinks inside a
     pruned directory are unlinked with their parent without following targets.
 
@@ -308,8 +314,11 @@ def audit_primary_cache(
                     if len(scored) > 1:
                         scored.sort(key=lambda x: x[0], reverse=True)
                         newest_mt = scored[0][0]
+                        idle_group = newest_mt <= cutoff
                         for mt, sz, h in scored[1:]:
-                            if mt <= cutoff and (newest_mt - mt) >= age_secs:
+                            if idle_group or (
+                                mt <= cutoff and (newest_mt - mt) >= age_secs
+                            ):
                                 categories["superseded_build_hashes"].append(
                                     (prof, h, sz)
                                 )
