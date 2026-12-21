@@ -68,6 +68,39 @@ async fn exercise_confirmation_keyboard(h: &TestHarness) -> Result<()> {
     Ok(())
 }
 
+/// Polls a JS boolean expression until it holds or the deadline elapses.
+async fn wait_for_js(h: &TestHarness, expr: &str, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(true) = h.eval::<bool>(expr).await {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::message(format!(
+                "timed out waiting for JS condition: {expr}"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Polls until no element matches `sel`.
+async fn wait_until_gone(h: &TestHarness, sel: &str, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let gone: bool = h.eval(&format!("!document.querySelector({sel:?})")).await?;
+        if gone {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::message(format!(
+                "{sel} still present after {timeout:?}"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn wait_for_label_row_gone(h: &TestHarness) -> Result<()> {
     let deadline = std::time::Instant::now() + TIMEOUT;
     loop {
@@ -329,8 +362,16 @@ async fn renaming_selected_label_preserves_quiz_and_groom_filters() -> Result<()
         .await?;
     h.click("#quiz-label-filter-button").await?;
     h.wait_for_selector("#quiz-label-Other", TIMEOUT).await?;
+    wait_for_js(
+        &h,
+        "document.querySelector('#quiz-label-Other')?.checked === !!document.querySelector('#quiz-selected-Other')",
+        TIMEOUT,
+    )
+    .await?;
     h.click("#quiz-label-Other").await?;
+    wait_until_gone(&h, "#quiz-selected-Other", TIMEOUT).await?;
     h.click(".label-filter-backdrop").await?;
+    wait_until_gone(&h, ".label-filter-panel", TIMEOUT).await?;
     h.wait_for_text("#quiz-prompt", "Rust card", TIMEOUT)
         .await?;
 
@@ -338,8 +379,16 @@ async fn renaming_selected_label_preserves_quiz_and_groom_filters() -> Result<()
     h.wait_for_selector("#groom-search", TIMEOUT).await?;
     h.click("#groom-label-filter-button").await?;
     h.wait_for_selector("#groom-label-Other", TIMEOUT).await?;
+    wait_for_js(
+        &h,
+        "document.querySelector('#groom-label-Other')?.checked === !!document.querySelector('#groom-selected-Other')",
+        TIMEOUT,
+    )
+    .await?;
     h.click("#groom-label-Other").await?;
+    wait_until_gone(&h, "#groom-selected-Other", TIMEOUT).await?;
     h.click(".label-filter-backdrop").await?;
+    wait_until_gone(&h, ".label-filter-panel", TIMEOUT).await?;
     h.wait_for_text("#groom-page-info", "of 1", TIMEOUT).await?;
     h.wait_for_text("#groom-results", "Rust card", TIMEOUT)
         .await?;
