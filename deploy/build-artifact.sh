@@ -9,7 +9,7 @@
 #   deploy/build-artifact.sh --check         # build, then preflight against the host
 #   deploy/build-artifact.sh --ship          # build, preflight, scp, run the server updater
 #
-# Overrides: FLASHER_HOST (default hetzner-wg), FLASHER_ARTIFACT_DIR (default /tmp).
+# Overrides: FLASHER_HOST (default hetzner-wg).
 #
 # deploy/preflight.sh runs before shipping (and for --check): it refuses an
 # artifact whose binaries need a shared library the target does not have
@@ -20,9 +20,8 @@
 # the binary built from uncommitted changes.
 set -euo pipefail
 
-root=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+root=$(CDPATH="" cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 host=${FLASHER_HOST:-hetzner-wg}
-out=${FLASHER_ARTIFACT_DIR:-/tmp}
 ship=0
 check=0
 
@@ -31,7 +30,6 @@ while [[ $# -gt 0 ]]; do
         --ship) ship=1; shift ;;
         --check) check=1; shift ;;
         --host) host=${2:?--host needs a value}; shift 2 ;;
-        --out) out=${2:?--out needs a value}; shift 2 ;;
         -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -80,7 +78,7 @@ done | sort -uV | tail -1)
     echo "glibc_max=$need"
 } > "$stage/MANIFEST"
 
-artifact="$out/flasher-artifact-$rev.tar.gz"
+artifact="/tmp/flasher-artifact-$rev.tar.gz"
 tar -czf "$artifact" -C "$stage" MANIFEST bin dist
 sha=$(sha256sum "$artifact" | cut -d' ' -f1)
 echo "artifact: $artifact"
