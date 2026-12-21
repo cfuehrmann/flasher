@@ -571,6 +571,11 @@ class ResolveNormalizeRootTests(unittest.TestCase):
         with self.assertRaises(resolver.ResolveError):
             self.norm("src/lib.rs", crate="nope-crate")
 
+    def test_invalid_crate_names_rejected(self):
+        for crate in ("..", "a/b", "a\\b", "", "   ", "a b", "../flasher-core"):
+            with self.assertRaises(resolver.ResolveError, msg=repr(crate)):
+                self.norm("src/lib.rs", crate=crate)
+
     def test_empty_pattern_rejected(self):
         with self.assertRaises(resolver.ResolveError):
             self.norm("")
@@ -620,35 +625,12 @@ class ResolveNormalizeWebTests(unittest.TestCase):
             self.norm("/etc/passwd")
 
 
-class ResolveGlobMatchesTests(unittest.TestCase):
-    def test_star_within_segment(self):
-        self.assertTrue(resolver.glob_matches(
-            "crates/flasher-core/src/*.rs", "crates/flasher-core/src/lib.rs"))
-        self.assertTrue(resolver.glob_matches("src/m*.rs", "src/markdown.rs"))
-
-    def test_star_does_not_cross_slash(self):
-        self.assertFalse(resolver.glob_matches(
-            "src/*.rs", "src/nested/deep.rs"))
-
-    def test_double_star_crosses_segments(self):
-        self.assertTrue(resolver.glob_matches(
-            "src/**/*.rs", "src/nested/deep.rs"))
-        self.assertTrue(resolver.glob_matches(
-            "src/**/*.rs", "src/lib.rs"))
-
-    def test_question_and_class(self):
-        self.assertTrue(resolver.glob_matches("src/lib.r?", "src/lib.rs"))
-        self.assertTrue(resolver.glob_matches("src/[a-z]ib.rs", "src/lib.rs"))
-        self.assertFalse(resolver.glob_matches("src/[a-z]ib.rs", "src/Lib.rs"))
-
-
 class ResolveValidationTests(unittest.TestCase):
     """Fail-closed matching against --list-files, with cargo stubbed out."""
 
     def test_matching_file_resolves(self):
         original = resolver.list_files
-        resolver.list_files = lambda crate, root=REPO_ROOT: [
-            "crates/flasher-core/src/lib.rs"]
+        resolver.list_files = lambda crate, pattern, root=REPO_ROOT: [pattern]
         self.addCleanup(setattr, resolver, "list_files", original)
         self.assertEqual(
             resolver.resolve("flasher-core", "src/lib.rs", REPO_ROOT),
@@ -656,8 +638,7 @@ class ResolveValidationTests(unittest.TestCase):
 
     def test_zero_match_fails_closed(self):
         original = resolver.list_files
-        resolver.list_files = lambda crate, root=REPO_ROOT: [
-            "crates/flasher-core/src/lib.rs"]
+        resolver.list_files = lambda crate, pattern, root=REPO_ROOT: []
         self.addCleanup(setattr, resolver, "list_files", original)
         with self.assertRaises(resolver.ResolveError):
             resolver.resolve("flasher-core", "src/nope.rs", REPO_ROOT)
@@ -725,6 +706,37 @@ class ResolveCliTests(unittest.TestCase):
                      ("--web", "crates/flasher-core/src/lib.rs")):
             result = self.run_resolver(*args)
             self.assertNotEqual(result.returncode, 0, str(args))
+            self.assertEqual(result.stdout, "")
+
+    def test_excluded_crate_fails_closed(self):
+        # crates/flasher-e2e/** is in .cargo/mutants.toml exclude_globs;
+        # validation without --no-config must list zero files for it.
+        result = self.run_resolver("--crate", "flasher-e2e", "src/lib.rs")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_negated_class_glob_fails_closed(self):
+        result = self.run_resolver("--web", "src/[^a-z]*.rs")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_brace_and_embedded_double_star_globs_accepted(self):
+        for pattern in ("src/{api,auth}.rs", "src/**.rs"):
+            result = self.run_resolver("--web", pattern)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stdout.strip(), pattern)
+
+    def test_invalid_glob_fails_closed(self):
+        result = self.run_resolver("--web", "src/[.rs")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_dotdot_crate_and_whitespace_pattern_fail_closed(self):
+        for args in (("--crate", "..", "src/lib.rs"),
+                     ("--crate", "flasher-core", "   "),
+                     ("--web", "   ")):
+            result = self.run_resolver(*args)
+            self.assertEqual(result.returncode, 1, str(args) + result.stdout + result.stderr)
             self.assertEqual(result.stdout, "")
 
 

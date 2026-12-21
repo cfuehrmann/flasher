@@ -8,22 +8,24 @@ the leptos workspace (which wants `src/...`) looks like a passing run.
 
 This helper accepts both spellings (plus `<crate>/src/...` and absolute
 paths under the repo root), normalizes to the exact form the target
-`cargo mutants --list-files` expects, and verifies the result matches
-at least one listed source file. A typo, nonexistent path, or
-zero-match glob exits 1 instead of silently testing nothing; a valid
-file with no mutable constructs still succeeds (`--list-files` lists
-source files, not mutants).
+`cargo mutants` expects, and verifies the result matches at least one
+listed source file by running `cargo mutants --list-files --file
+<normalized>` itself — so glob semantics (`[^...]`, `{a,b}`, embedded
+`**`, invalid-glob errors) and `.cargo/mutants.toml` `exclude_globs`
+match the real run exactly, with no reimplemented matcher. A typo,
+nonexistent path, excluded file, or zero-match glob exits 1 instead of
+silently testing nothing; a valid file with no mutable constructs still
+succeeds (`--list-files` lists source files, not mutants).
 
 Usage:
-    scripts/resolve-mutants-file --crate <crate> <pattern>
-    scripts/resolve-mutants-file --web <pattern>
+    scripts/resolve-mutants-file --crate <crate> -- <pattern>
+    scripts/resolve-mutants-file --web -- <pattern>
 
 Prints only the normalized path/glob to stdout on success; diagnostics
 go to stderr. Stdlib only.
 """
 
 import argparse
-import fnmatch
 import subprocess
 import sys
 import tomllib
@@ -76,6 +78,15 @@ def _known_crates(root: Path) -> set[str]:
 
 
 def _check_crate(crate: str, root: Path) -> None:
+    if (
+        not crate
+        or not crate.strip()
+        or any(ch.isspace() for ch in crate)
+        or "/" in crate
+        or "\\" in crate
+        or ".." in crate
+    ):
+        raise ResolveError(f"invalid crate name {crate!r}")
     manifest = root / "crates" / crate / "Cargo.toml"
     if not manifest.is_file():
         raise ResolveError(
@@ -87,7 +98,7 @@ def _check_crate(crate: str, root: Path) -> None:
             name = tomllib.load(handle).get("package", {}).get("name")
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise ResolveError(f"cannot read {manifest}: {exc}") from exc
-    if name is not None and name != crate:
+    if name != crate:
         raise ResolveError(
             f"crate {crate!r}: {manifest} declares package name {name!r}"
         )
@@ -147,39 +158,29 @@ def normalize_web(pattern: str, root: Path = ROOT) -> str:
     return "/".join(parts)
 
 
-def glob_matches(pattern: str, path: str) -> bool:
-    """Match a slash glob against a listed file, segment by segment.
+def list_files(
+    crate: str | None, file_pattern: str, root: Path = ROOT
+) -> list[str]:
+    """Run `cargo mutants --list-files --file <pattern>` for the package.
 
-    `*`, `?`, and `[...]` do not cross `/`; a `**` segment matches zero
-    or more whole segments. Mirrors cargo-mutants' "globs containing
-    slash match the entire path" semantics.
+    Deliberately without `--no-config`: `.cargo/mutants.toml`
+    `exclude_globs` (e.g. `crates/flasher-e2e/**`) must apply, so an
+    excluded crate lists zero files and fails closed. Passing the
+    pattern to cargo-mutants itself gives exact glob parity (negated
+    classes, braces, embedded `**`, invalid-glob errors) for free.
     """
-    pparts = pattern.split("/")
-    sparts = path.split("/")
-
-    def rec(pi: int, si: int) -> bool:
-        if pi == len(pparts):
-            return si == len(sparts)
-        seg = pparts[pi]
-        if seg == "**":
-            return any(rec(pi + 1, skip) for skip in range(si, len(sparts) + 1))
-        if si >= len(sparts):
-            return False
-        return fnmatch.fnmatchcase(sparts[si], seg) and rec(pi + 1, si + 1)
-
-    return rec(0, 0)
-
-
-def list_files(crate: str | None, root: Path = ROOT) -> list[str]:
-    """Run `cargo mutants --list-files --no-config` for the target package."""
     if crate is None:
         cmd = [
-            "cargo", "mutants", "--list-files", "--no-config",
+            "cargo", "mutants", "--list-files",
             "--manifest-path", "frontends/leptos/Cargo.toml",
             "--no-default-features", "--features", "ssr",
+            "--file", file_pattern,
         ]
     else:
-        cmd = ["cargo", "mutants", "--list-files", "--no-config", "-p", crate]
+        cmd = [
+            "cargo", "mutants", "--list-files",
+            "-p", crate, "--file", file_pattern,
+        ]
     try:
         proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
     except OSError as exc:
@@ -193,15 +194,15 @@ def list_files(crate: str | None, root: Path = ROOT) -> list[str]:
 
 
 def resolve(crate: str | None, pattern: str, root: Path = ROOT) -> str:
-    """Normalize `pattern` and verify it matches a listed source file."""
+    """Normalize `pattern` and verify cargo-mutants lists a file for it."""
     if crate is None:
         normalized = normalize_web(pattern, root)
         target = "frontends/leptos"
     else:
         normalized = normalize_root(crate, pattern, root)
         target = f"crates/{crate}"
-    files = list_files(crate, root)
-    if not any(glob_matches(normalized, listed) for listed in files):
+    files = list_files(crate, normalized, root)
+    if not files:
         raise ResolveError(
             f"pattern {pattern!r} (normalized: {normalized!r}) matches no "
             f"source file in {target} per `cargo mutants --list-files`; "
