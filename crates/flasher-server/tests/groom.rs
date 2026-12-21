@@ -4,7 +4,7 @@
 
 use flasher_server::{AppState, serve};
 use flasher_store::Store;
-use flasher_types::{CardResponse, CardState, FindCardsResponse};
+use flasher_types::{CardResponse, CardState, FindCardsResponse, SaveCardEditRequest};
 use tokio::net::TcpListener;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -239,6 +239,61 @@ async fn get_card_by_id_smoke() -> TestResult {
     assert_eq!(resp.status(), 404);
     let resp = reqwest::get(format!("{base}/api/cards/next")).await?;
     assert_eq!(resp.status(), 200);
+
+    server.abort();
+    Ok(())
+}
+
+/// `PUT /api/cards/{id}` with an unknown label or an empty label set is
+/// 422 (`ApiError::InvalidLabels`) and must not half-apply: neither the
+/// prompt nor the labels change.
+#[tokio::test]
+async fn put_rejects_unknown_or_empty_labels_as_422_without_modifying_card() -> TestResult {
+    let TestServer { base, server, .. } = start_test_server().await?;
+    let client = reqwest::Client::new();
+    let id = create_card(&base, "Q?", "A.").await?;
+    let created: CardResponse = reqwest::get(format!("{base}/api/cards/{id}"))
+        .await?
+        .json()
+        .await?;
+
+    let resp = client
+        .put(format!("{base}/api/cards/{id}"))
+        .json(&SaveCardEditRequest {
+            expected_revision: created.revision,
+            prompt: "HALF-PATCHED".to_owned(),
+            solution: "A.".to_owned(),
+            labels: vec!["Nope".to_owned()],
+        })
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let unchanged: CardResponse = reqwest::get(format!("{base}/api/cards/{id}"))
+        .await?
+        .json()
+        .await?;
+    assert_eq!(unchanged.prompt, "Q?");
+    assert_eq!(unchanged.solution, "A.");
+    assert_eq!(unchanged.labels, ["A".to_owned()]);
+
+    let resp = client
+        .put(format!("{base}/api/cards/{id}"))
+        .json(&SaveCardEditRequest {
+            expected_revision: created.revision,
+            prompt: "HALF-PATCHED".to_owned(),
+            solution: "A.".to_owned(),
+            labels: vec![],
+        })
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let unchanged: CardResponse = reqwest::get(format!("{base}/api/cards/{id}"))
+        .await?
+        .json()
+        .await?;
+    assert_eq!(unchanged.prompt, "Q?");
+    assert_eq!(unchanged.solution, "A.");
+    assert_eq!(unchanged.labels, ["A".to_owned()]);
 
     server.abort();
     Ok(())
