@@ -1,12 +1,11 @@
 //! Groom tab e2e tests: search-as-you-type (with full unicode case
-//! folding), the clear button, the enabled/disabled/all status filter,
-//! paging, the enable/disable toggle, the row "⋯" overflow
-//! menu (incl. its aria-expanded state and the one-line meta row at
-//! mobile width), delete with a confirm modal (including the
-//! last-item-on-page fallback), progress reset, and
-//! the cross-feature round "disabled card becomes quizzable once enabled"
-//! — all click-driven through the browser, with the database only used
-//! for seeding and white-box verification.
+//! folding), the clear button, the union label filter, paging, the shared
+//! editor's label toggle, the row "⋯" overflow menu (incl. its
+//! aria-expanded state and the one-line meta row at mobile width), delete
+//! with a confirm modal (including the last-item-on-page fallback),
+//! progress reset, and the cross-feature round "a created card is quizzable
+//! until filtered out" — all click-driven through the browser, with the
+//! database only used for seeding and white-box verification.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -90,8 +89,8 @@ async fn seed_card(
         .map_err(store_err)
 }
 
-/// Seeds `n` enabled state=new cards `P01..Pn` (`card-p01..`) with
-/// ascending `next_time` values, so the list order is deterministic.
+/// Seeds `n` Enabled-labelled state=new cards `P01..Pn` (`card-p01..`)
+/// with ascending `next_time` values, so the list order is deterministic.
 async fn seed_page_cards(store: &Store, user_id: i64, n: usize, id_prefix: &str) -> Result<()> {
     let now = now_ms();
     for i in 1..=n {
@@ -548,16 +547,17 @@ async fn clear_button_resets_search() -> Result<()> {
     Ok(())
 }
 
-/// Status filter (issue #127): the first-usage default `all` lists every
-/// card, `enabled` hides disabled ones, `disabled` lists only those —
-/// and switching the filter resets to page 0 (checked from page 2 of the
-/// enabled list).
+/// Union label filter (owner decision 2026-08-01): the first-usage
+/// default selects every label and lists every card; selecting only
+/// `Enabled` hides the `Disabled`-labelled card, selecting only `Disabled`
+/// lists only that card — and switching the selection resets to page 0
+/// (checked from page 2 of the Enabled-only list).
 #[tokio::test]
 #[ignore = "browser"]
 async fn filter_enabled_disabled_all() -> Result<()> {
     let h = TestHarness::start().await?;
     let (store, user_id) = seed_store(&h).await?;
-    // 11 enabled cards plus 1 disabled card.
+    // 11 Enabled-labelled cards plus 1 Disabled-labelled card.
     seed_page_cards(&store, user_id, 11, "card-f").await?;
     let now = now_ms();
     seed_card(
@@ -597,7 +597,8 @@ async fn filter_enabled_disabled_all() -> Result<()> {
     }
     h.screenshot("04_groom/filter-all").await?;
 
-    // Only `Enabled`: the disabled card hides, the 11 enabled paginate.
+    // Only the `Enabled` label: the `Disabled`-labelled card hides, the
+    // 11 others paginate.
     set_label_filter(&h, "groom", &["Enabled"]).await?;
     h.wait_for_text("#groom-page-info", &showing(0, fit, 11), TIMEOUT)
         .await?;
@@ -609,7 +610,8 @@ async fn filter_enabled_disabled_all() -> Result<()> {
     }
     h.screenshot("04_groom/filter-enabled").await?;
 
-    // Go to page 2, then switch to Disabled-only: it must reset to page 0.
+    // Go to page 2, then switch to Disabled-label-only: it must reset to
+    // page 0.
     h.click("#groom-next").await?;
     h.wait_for_text("#groom-page-info", &showing(1, fit, 11), TIMEOUT)
         .await?;
@@ -692,7 +694,7 @@ async fn filter_and_search_survive_tab_switch_and_reload() -> Result<()> {
     h.wait_for_text("#groom-page-info", "of 3", TIMEOUT).await?;
 
     // Filter `Disabled` only, then search `alpha`: exactly the one
-    // matching disabled card remains.
+    // matching Disabled-labelled card remains.
     set_label_filter(&h, "groom", &["Disabled"]).await?;
     h.wait_for_text("#groom-page-info", "of 2", TIMEOUT).await?;
     h.type_into("#groom-search", "alpha").await?;
@@ -755,8 +757,8 @@ async fn toggle_last_item_out_of_filter_goes_back() -> Result<()> {
         .await?;
 
     // The first-usage default selects everything; the fallback this
-    // test pins needs the Enabled-only filter so the toggle drops the
-    // row out.
+    // test pins needs the Enabled-label-only filter so the label change
+    // drops the row out.
     set_label_filter(&h, "groom", &["Enabled"]).await?;
     h.wait_for_text("#groom-page-info", &showing(0, fit, fit + 1), TIMEOUT)
         .await?;
@@ -767,9 +769,9 @@ async fn toggle_last_item_out_of_filter_goes_back() -> Result<()> {
         return Err(Error::message("page 2 should show exactly 1 row"));
     }
 
-    // Disabling the single row of page 2 (via Edit) drops
-    // it out of the Enabled-only filter: the UI must land back on
-    // page 1 with the refreshed count.
+    // Switching the single row of page 2 (via Edit) from the Enabled
+    // label to the Disabled label drops it out of the Enabled-only
+    // filter: the UI must land back on page 1 with the refreshed count.
     let last_id = format!("card-t{:02}", fit + 1);
     h.click(&format!("#edit-{last_id}")).await?;
     h.wait_for_selector("#editor-prompt", TIMEOUT).await?;
@@ -793,8 +795,9 @@ async fn toggle_last_item_out_of_filter_goes_back() -> Result<()> {
     Ok(())
 }
 
-/// Paging: 12 enabled cards spread over several viewport-fitted pages;
-/// the prev/next buttons and the "showing X–Y of Z" line stay in sync.
+/// Paging: 12 Enabled-labelled cards spread over several viewport-fitted
+/// pages; the prev/next buttons and the "showing X–Y of Z" line stay in
+/// sync.
 /// Page-size expectations are computed from the calibrated fit (owner
 /// wish 2026-07-31: the page size is the number of rows that fit the
 /// viewport), never hard-coded.
@@ -866,11 +869,12 @@ async fn paging_walks_two_pages() -> Result<()> {
     Ok(())
 }
 
-/// Enable/disable toggle: the store row follows each click immediately.
-/// Under the `enabled` filter disabling a card removes its row
-/// (it no longer matches the filter); the `disabled` filter then shows it
-/// with the badge and the `Enable` action, and enabling it there removes
-/// it again.
+/// Label toggle via the shared editor: the store row follows each save
+/// immediately. Under the `Enabled`-label filter switching the card to
+/// `Disabled` removes its row (it no longer matches the union); the
+/// `Disabled`-label filter then shows it with the Disabled badge, and
+/// switching back removes it from that filter and restores it under
+/// `Enabled`.
 #[tokio::test]
 #[ignore = "browser"]
 async fn disable_enable_toggle() -> Result<()> {
@@ -905,12 +909,12 @@ async fn disable_enable_toggle() -> Result<()> {
     h.wait_for_selector("#groom-selected-Enabled", TIMEOUT)
         .await?;
     // The first-usage default selects everything; this test is about
-    // the filter interplay, so it starts from Enabled-only.
+    // the filter interplay, so it starts from Enabled-label-only.
     set_label_filter(&h, "groom", &["Enabled"]).await?;
     h.wait_for_selector("#edit-card-toggle", TIMEOUT).await?;
 
-    // Disable via Edit: the row leaves the Enabled-only
-    // filter, and the store row gains the Disabled label.
+    // Switch to the Disabled label via Edit: the row leaves the
+    // Enabled-only filter, and the store row gains the Disabled label.
     h.click("#edit-card-toggle").await?;
     h.wait_for_selector("#editor-prompt", TIMEOUT).await?;
     h.click("#editor-label-Enabled").await?;
@@ -927,15 +931,16 @@ async fn disable_enable_toggle() -> Result<()> {
         return Err(Error::message("store row should carry the Disabled label"));
     }
 
-    // The Disabled-only filter shows the card, label-badged.
+    // The Disabled-label-only filter shows the card, label-badged.
     set_label_filter(&h, "groom", &["Disabled"]).await?;
     h.wait_for_selector("#label-Disabled-card-toggle", TIMEOUT)
         .await?;
     h.screenshot("04_groom/disabled-badge").await?;
 
-    // Enable again via Edit: the row leaves the Disabled-only
-    // filter, the store row follows, and Enabled-only shows the card
-    // with the Enabled badge instead.
+    // Switch back to the Enabled label via Edit: the row leaves the
+    // Disabled-label-only filter, the store row follows, and the
+    // Enabled-label-only filter shows the card with the Enabled badge
+    // instead.
     h.click("#edit-card-toggle").await?;
     h.wait_for_selector("#editor-prompt", TIMEOUT).await?;
     h.click("#editor-label-Disabled").await?;
@@ -1283,7 +1288,7 @@ async fn delete_modal_warns_about_existing_progress() -> Result<()> {
 /// item is chosen (which arms the confirm modal). Also pins the owner
 /// requirement behind the redesign: the meta line — badges + due +
 /// actions — stays on ONE line even at mobile width for the common
-/// worst case (new + disabled; fresh cards start disabled).
+/// worst case (state `new` plus the long `Disabled` fixture label).
 #[tokio::test]
 #[ignore = "browser"]
 async fn row_menu_opens_and_dismisses() -> Result<()> {
@@ -1308,8 +1313,9 @@ async fn row_menu_opens_and_dismisses() -> Result<()> {
     // briefly replaces the rows with the Loading state, which would
     // race the one-shot evals below.
     wait_for_calibration(&h).await?;
-    // The card is seeded disabled (new + disabled is the widest badge
-    // combination); the first-usage default filter `all` lists it.
+    // The card is seeded with the long Disabled label (state `new` plus
+    // that label is the widest badge combination); the first-usage
+    // default selection (everything selected) lists it.
     h.wait_for_selector("#menu-card-menu", TIMEOUT).await?;
     if h.eval::<bool>("!!document.querySelector('.groom-menu')")
         .await?
@@ -1326,8 +1332,8 @@ async fn row_menu_opens_and_dismisses() -> Result<()> {
     }
 
     // One-line meta row, checked at desktop width and at 390px mobile
-    // (new + disabled is the common widest combination; fresh cards
-    // start disabled).
+    // (state `new` plus the long Disabled fixture label is the common
+    // widest combination).
     let probe = h.eval::<String>(META_PROBE).await?;
     if !probe.contains("\"same_line\":true") {
         return Err(Error::message(format!(
@@ -1807,7 +1813,7 @@ async fn row_labels_button_edits_the_cards_labels() -> Result<()> {
 
     // Labels exist only once used: mint "Enabled" BEFORE the page loads
     // (its labels fetch happens at mount) so the shared editor can offer
-    // it (the card itself starts Disabled-only).
+    // it (the card itself starts with only the Disabled label).
     store
         .ensure_label(user_id, "Enabled")
         .await

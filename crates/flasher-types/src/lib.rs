@@ -104,22 +104,6 @@ pub struct CreateCardRequest {
     pub labels: Vec<String>,
 }
 
-/// Body of `PATCH /api/cards/{id}`: an all-optional partial update of the
-/// content fields, like the old `CardUpdate` — `null`/absent leaves the
-/// field unchanged. `labels` REPLACES the card's whole label set; only
-/// existing label names are accepted and the set must not be empty (the
-/// server rejects both with 422). A body with all three fields absent is
-/// rejected with 422 by the server.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct CardUpdateRequest {
-    #[serde(default)]
-    pub prompt: Option<String>,
-    #[serde(default)]
-    pub solution: Option<String>,
-    #[serde(default)]
-    pub labels: Option<Vec<String>>,
-}
-
 /// One label as returned by `GET /api/labels`. The numeric ID is the stable
 /// identity; the name is a user-visible value that may be renamed. Card
 /// filter requests still carry names at the current internal wire boundary.
@@ -435,28 +419,6 @@ mod tests {
         );
         let parsed: CreateCardRequest = serde_json::from_str(&json)?;
         assert_eq!(parsed, request);
-        Ok(())
-    }
-
-    #[test]
-    fn card_update_request_is_all_optional() -> TestResult {
-        let empty: CardUpdateRequest = serde_json::from_str("{}")?;
-        assert_eq!(
-            empty,
-            CardUpdateRequest {
-                prompt: None,
-                solution: None,
-                labels: None,
-            }
-        );
-        let partial: CardUpdateRequest = serde_json::from_str(r#"{"labels":["Disabled"]}"#)?;
-        assert_eq!(partial.labels, Some(vec!["Disabled".to_owned()]));
-        assert_eq!(partial.prompt, None);
-        let json = serde_json::to_string(&partial)?;
-        assert_eq!(
-            json,
-            r#"{"prompt":null,"solution":null,"labels":["Disabled"]}"#
-        );
         Ok(())
     }
 

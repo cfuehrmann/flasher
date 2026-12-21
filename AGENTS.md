@@ -56,9 +56,12 @@ lists tasks. `mise.toml` + `mise.lock` pin tools; after changing `[tools]`, run
    and may white-box assert through the db. Each has a fresh db/browser profile,
    is parallel-safe, and uses state waits — never sleeps/retries. Passkey
    ceremonies use a CDP virtual authenticator.
-2. The HTTP API is internal: **no API behavior tests** beyond smoke checks such
-   as health. Sole exception: auth security negative paths in
-   `crates/flasher-server/tests/auth_negative.rs`.
+2. The HTTP API is internal: **no new API behavior tests** beyond narrow
+   low-level contract/smoke checks. `crates/flasher-server/tests/` holds only
+   `health.rs`, `auth_negative.rs`, `auth.rs`, `cache_headers.rs`,
+   `sigterm.rs`, `autosave.rs`, `groom.rs`, and `rating.rs`; Chromium e2e
+   remains the sole public UI test surface. The sole API-security exception is
+   auth negative paths in `auth_negative.rs`.
 3. Use `insta` for importer/migration goldens and host ssr tests for
    markup/routes. Vertical slices only: core + internal API + UI + browser
    e2e together, never backend without its user-facing test surface.

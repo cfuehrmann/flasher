@@ -330,7 +330,7 @@ async fn quiz_shows_due_cards_regardless_of_labels() -> Result<()> {
         false,
     )
     .await?;
-    // Due, carrying the fixture's "disabled-style" label — an arbitrary
+    // Due, carrying the fixture's "Disabled" label — an arbitrary
     // name with no effect on quizzability.
     seed_card(
         &store,
@@ -547,16 +547,17 @@ async fn set_label_filter(h: &TestHarness, id_prefix: &str, only: &[&str]) -> Re
 }
 
 /// The quiz's label filter (owner decision 2026-08-01): selects which
-/// labels may be quizzed (union semantics, default Enabled-only), is
-/// persisted across a real reload, and is independent of the groom
-/// tab's own persisted selection.
+/// labels may be quizzed (union semantics, first-usage default selects
+/// all labels), is persisted across a real reload, and is independent of
+/// the groom tab's own persisted selection.
 #[tokio::test]
 #[ignore = "browser"]
 async fn quiz_label_filter_selects_persists_and_is_independent() -> Result<()> {
     let h = TestHarness::start().await?;
     let (store, user_id) = seed_store(&h).await?;
     let now = now_ms();
-    // An enabled due card (earliest) and a disabled due card.
+    // Two due cards (earliest first), carrying the fixture's
+    // Enabled/Disabled labels.
     seed_card(
         &store,
         user_id,
@@ -600,12 +601,12 @@ async fn quiz_label_filter_selects_persists_and_is_independent() -> Result<()> {
     h.screenshot("03_quiz/quiz-label-panel").await?;
     h.click(".label-filter-backdrop").await?;
 
-    // Disabled only: the next card is the disabled one.
+    // Disabled label only: the next card is the one carrying it.
     set_label_filter(&h, "quiz", &["Disabled"]).await?;
     h.wait_for_text("#quiz-prompt", "Disabled prompt", TIMEOUT)
         .await?;
 
-    // Both: due order wins (the enabled card is due earliest).
+    // Both: due order wins (the Enabled-labelled card is due earliest).
     set_label_filter(&h, "quiz", &["Enabled", "Disabled"]).await?;
     h.wait_for_text("#quiz-prompt", "Enabled prompt", TIMEOUT)
         .await?;
@@ -615,7 +616,7 @@ async fn quiz_label_filter_selects_persists_and_is_independent() -> Result<()> {
     h.wait_for_text("#quiz-done", "no due cards match", TIMEOUT)
         .await?;
 
-    // Back to Disabled-only, then a real reload: the selection persists.
+    // Back to Disabled-label-only, then a real reload: the selection persists.
     set_label_filter(&h, "quiz", &["Disabled"]).await?;
     h.wait_for_text("#quiz-prompt", "Disabled prompt", TIMEOUT)
         .await?;
