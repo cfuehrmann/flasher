@@ -481,9 +481,26 @@ async fn capture_app_screenshots() -> Result<()> {
     h.click("#quiz-label-filter-button").await?;
     h.wait_for_selector("#quiz-label-filter-panel .label-filter-item input", TIMEOUT)
         .await?;
-    h.click("#quiz-label-Disabled").await?;
-    h.click(".label-filter-backdrop").await?;
+    // Normalize the filter to Enabled-only rather than assuming `Disabled`
+    // starts selected; wait for the checkbox's reactive `checked` property
+    // to agree with the selection badge before reading or clicking it.
+    h.wait_for_selector("#quiz-selected-Enabled", TIMEOUT)
+        .await?;
+    wait_for_js(
+        &h,
+        "document.querySelector('#quiz-label-Disabled')?.checked === !!document.querySelector('#quiz-selected-Disabled')",
+        TIMEOUT,
+    )
+    .await?;
+    if h.eval::<bool>("!!document.querySelector('#quiz-selected-Disabled')")
+        .await?
+    {
+        h.click("#quiz-label-Disabled").await?;
+        wait_until_gone(&h, "#quiz-selected-Disabled", TIMEOUT).await?;
+    }
     h.wait_for_text("#quiz-prompt", "Bayes", TIMEOUT).await?;
+    h.click(".label-filter-backdrop").await?;
+    wait_until_gone(&h, ".label-filter-panel", TIMEOUT).await?;
     // The prompt carries inline math; wait until KaTeX typeset it.
     wait_for_js(
         &h,

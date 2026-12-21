@@ -9,7 +9,7 @@
     <!-- Asset hrefs are project-relative ("public/...", not "/public/..."):
          trunk 0.22 reads a leading "/" as a filesystem-absolute path (#1045)
          and fails the build, so keep them relative. -->
-    <link data-trunk rel="css" href="public/app.css" />
+    <link data-trunk rel="inline" type="css" href="public/app.css" />
     <link data-trunk rel="copy-file" href="public/robots.txt" />
     <link data-trunk rel="copy-file" href="public/llms.txt" />
     <link data-trunk rel="copy-file" href="public/favicon.svg" />

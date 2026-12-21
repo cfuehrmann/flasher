@@ -100,7 +100,10 @@ async fn valid_session_unlocks_api_expired_does_not() -> TestResult {
         .await?
         .json()
         .await?;
-    assert_eq!(session, serde_json::json!({"username": "alice"}));
+    assert_eq!(
+        session,
+        serde_json::json!({"username": "alice", "dev_mode": false})
+    );
 
     // Expired sessions (checked against the wall clock) are rejected.
     for token in ["dead-token", "never-existed"] {
@@ -326,7 +329,10 @@ async fn dev_bypass_answers_session_and_needs_no_cookie() -> TestResult {
         .await?
         .json()
         .await?;
-    assert_eq!(session, serde_json::json!({"username": "e2e"}));
+    assert_eq!(
+        session,
+        serde_json::json!({"username": "e2e", "dev_mode": true})
+    );
 
     server.abort();
     Ok(())

@@ -4,9 +4,9 @@
 //! `GET /api/auth/session` who it is talking to. A 200 `null` (auth mode,
 //! no session) swaps the whole app for the centered auth screen
 //! ([`AuthScreen`]) — first-run register or one-button login, decided by
-//! `GET /api/auth/bootstrap`. A 200 with the user means logged in; a
-//! second probe with cookies suppressed still answers with the user only
-//! in dev-bypass mode, which is how the UI tells the two modes apart. Any
+//! `GET /api/auth/bootstrap`. A 200 with the user means logged in; the
+//! same response's `dev_mode` flag tells dev bypass from a real session
+//! in that single round trip. Any
 //! mid-session 401 from a data API call bounces back to the auth screen
 //! via [`api::on_unauthorized`] (auth ceremony 401s are surfaced locally
 //! instead — a failed ceremony says nothing about the session).
@@ -319,16 +319,15 @@ pub fn App() -> impl IntoView {
             auth_state.set(AuthState::Unauthenticated);
         });
         // Startup session probe: 200 with the user → app; 200 `null` (or
-        // an error) → auth screen. A second probe with cookies suppressed
-        // tells dev bypass (still answers with the user) from a real
-        // session (200 `null` without the cookie).
+        // an error) → auth screen. `dev_mode` rides along in the same
+        // response, so this is a single round trip.
         Effect::new(move |_| {
             leptos::task::spawn_local(async move {
-                let next = match api::session(true).await {
-                    Ok(Some(username)) => {
-                        let dev_mode = matches!(api::session(false).await, Ok(Some(_)));
-                        AuthState::Authed { username, dev_mode }
-                    }
+                let next = match api::session().await {
+                    Ok(Some(session)) => AuthState::Authed {
+                        username: session.username,
+                        dev_mode: session.dev_mode,
+                    },
                     // A network/server error also lands on the auth
                     // screen, whose bootstrap fetch then shows the error.
                     Ok(None) | Err(_) => AuthState::Unauthenticated,
@@ -336,9 +335,19 @@ pub fn App() -> impl IntoView {
                 auth_state.set(next);
             });
         });
-        // The health line and the fresh-load route restore only make sense
-        // once logged in; re-runs on each login. A deep Groom edit fetches
-        // its persisted card, then the editor loads that card's draft.
+        // The health line runs in parallel once logged in; it must never
+        // delay mounting the primary tab.
+        Effect::new(move |_| {
+            if matches!(auth_state.get(), AuthState::Authed { .. }) {
+                leptos::task::spawn_local(async move {
+                    health.set(Some(api::health().await));
+                });
+            }
+        });
+        // The fresh-load route restore only makes sense once logged in;
+        // re-runs on each login. A plain tab route mounts at once; a deep
+        // Groom edit fetches its persisted card first, then the editor
+        // loads that card's draft.
         Effect::new(move |_| {
             if matches!(auth_state.get(), AuthState::Authed { .. }) {
                 // Capture the route SYNCHRONOUSLY, before any await
@@ -346,34 +355,32 @@ pub fn App() -> impl IntoView {
                 // would restore whatever URL a fast tab click left
                 // behind, yanking the user back when the restore lands.
                 let start_route = route::initial_route();
-                leptos::task::spawn_local(async move {
-                    health.set(Some(api::health().await));
-                    // Re-check after the awaits (F5): if the user
-                    // navigated to another tab during the fetch window,
-                    // drop the restore instead of yanking them back —
-                    // but always release the `restored` gate below.
-                    if tab.get_untracked() == start_route.tab() {
-                        // The wildcard is every Tab route except AddCard —
-                        // spelling the three variants out would only add
-                        // noise (and a newer clippy flags the wildcard).
-                        #[allow(clippy::match_wildcard_for_single_variants)]
-                        match start_route {
-                            route::Route::GroomEdit(id) => {
-                                if let Ok(Some(card)) = api::get_card(&id).await {
-                                    editing.set(Some(EditTarget::edit(&card)));
-                                } else {
-                                    // The card is gone (or the fetch
-                                    // failed): the groom tab, URL
-                                    // rewritten to match; a leftover
-                                    // draft still prompts the banner.
-                                    route::replace_tab(Tab::Groom);
-                                }
-                            }
-                            route::Route::Tab(_) => {}
-                        }
+                let start_tab = start_route.tab();
+                match start_route {
+                    route::Route::Tab(_) => {
+                        restored.set(true);
                     }
-                    restored.set(true);
-                });
+                    route::Route::GroomEdit(id) => {
+                        leptos::task::spawn_local(async move {
+                            // Re-check after the await (F5): if the user
+                            // navigated to another tab during the fetch
+                            // window, drop the restore instead of yanking
+                            // them back — but always release the gate.
+                            if tab.get_untracked() == start_tab
+                                && let Ok(Some(card)) = api::get_card(&id).await
+                            {
+                                editing.set(Some(EditTarget::edit(&card)));
+                            } else if tab.get_untracked() == start_tab {
+                                // The card is gone (or the fetch
+                                // failed): the groom tab, URL
+                                // rewritten to match; a leftover
+                                // draft still prompts the banner.
+                                route::replace_tab(Tab::Groom);
+                            }
+                            restored.set(true);
+                        });
+                    }
+                }
             }
         });
     }

@@ -92,6 +92,7 @@ use std::time::{Duration, Instant};
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::cdp::browser_protocol::emulation::SetDeviceMetricsOverrideParams;
 use chromiumoxide::cdp::browser_protocol::log::EventEntryAdded;
+use chromiumoxide::cdp::browser_protocol::page::EventLifecycleEvent;
 use chromiumoxide::cdp::js_protocol::runtime::{
     EventConsoleApiCalled, EventExceptionThrown, RemoteObject,
 };
@@ -387,11 +388,8 @@ impl TestHarness {
             )
             .await?,
         );
-        page.goto(format!("{base_url}/"))
-            .await
-            .map_err(Error::Cdp)?;
-
-        Ok(Self {
+        navigate(&page, &format!("{base_url}/")).await?;
+        let harness = Self {
             page,
             base_url,
             repo_root,
@@ -404,7 +402,17 @@ impl TestHarness {
             console_barrier_seen,
             console_barrier_notify,
             console_task: startup.console_task.take(),
-        })
+        };
+        // The startup page runs against the empty database and fetches the
+        // (empty) labels list. Let that boot settle before returning so a
+        // test's seeding cannot overlap it and get persisted as a partial
+        // first-usage label selection in `localStorage`.
+        if matches!(mode, Mode::DevBypass) {
+            harness
+                .wait_for_selector("#quiz-done", DEFAULT_TIMEOUT)
+                .await?;
+        }
+        Ok(harness)
     }
 
     /// Enables the `WebAuthn` CDP domain and adds a virtual authenticator
@@ -619,8 +627,14 @@ impl TestHarness {
     /// Navigate the page to `path` (joined onto [`Self::base_url`]).
     pub async fn goto(&self, path: &str) -> Result<()> {
         let url = format!("{}{}", self.base_url, path);
-        self.page.goto(url).await.map_err(Error::Cdp)?;
-        Ok(())
+        if path == "/" {
+            // `/` canonicalizes via a startup `history.replaceState`, which
+            // breaks chromiumoxide's `Page.navigate` lifecycle watcher.
+            navigate(&self.page, &url).await
+        } else {
+            self.page.goto(url).await.map_err(Error::Cdp)?;
+            Ok(())
+        }
     }
 
     /// `document.title` of the current page.
@@ -1247,6 +1261,51 @@ fn remote_object_text(object: &RemoteObject) -> String {
         };
     }
     object.description.clone().unwrap_or_default()
+}
+
+/// Navigate `page` to `url` and wait for the new document's `load`
+/// lifecycle event without using `chromiumoxide`'s `Page::goto` watcher.
+///
+/// Used for `/`, whose startup `history.replaceState` to `/quiz` emits a
+/// same-document navigation during boot; chromiumoxide's `Page.navigate`
+/// watcher expects a load lifecycle that the same-document event invalidates,
+/// leaving `goto` stuck until the CDP command timeout. Driving the navigation
+/// from page JS and awaiting `Page.lifecycleEvent` directly waits for the
+/// same real load without that watcher.
+async fn navigate(page: &Page, url: &str) -> Result<()> {
+    let mut lifecycle = page
+        .event_listener::<EventLifecycleEvent>()
+        .await
+        .map_err(Error::Cdp)?;
+    page.evaluate(format!(
+        "(() => {{ setTimeout(() => {{ window.location.href = {}; }}, 0); return true; }})()",
+        json_str(url)
+    ))
+    .await
+    .map_err(Error::Cdp)?;
+    let deadline = Instant::now() + DEFAULT_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::message(format!(
+                "timed out navigating to {url} after {DEFAULT_TIMEOUT:?}"
+            )));
+        }
+        match tokio::time::timeout(remaining, lifecycle.next()).await {
+            Ok(Some(event)) if event.name == "load" => return Ok(()),
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(Error::message(format!(
+                    "lifecycle listener closed while navigating to {url}"
+                )));
+            }
+            Err(_) => {
+                return Err(Error::message(format!(
+                    "timed out navigating to {url} after {DEFAULT_TIMEOUT:?}"
+                )));
+            }
+        }
+    }
 }
 
 /// Launch headless Chromium with a unique per-test profile dir (see

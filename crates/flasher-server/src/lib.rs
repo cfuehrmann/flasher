@@ -529,7 +529,11 @@ pub fn app(dist_dir: PathBuf, state: AppState) -> Router {
         .fallback(api_fallback);
     Router::new()
         .nest("/api", api)
-        .fallback_service(ServeDir::new(dist_dir).fallback(ServeFile::new(index.clone())))
+        .fallback_service(
+            ServeDir::new(dist_dir)
+                .precompressed_br()
+                .fallback(ServeFile::new(index.clone()).precompressed_br()),
+        )
         .layer(middleware::from_fn(cache_headers))
         // Security headers (CSP, nosniff) on every response, static + API.
         .layer(middleware::from_fn_with_state(
@@ -763,9 +767,13 @@ async fn auth_bootstrap(
 /// a valid session (dev bypass always answers with the user). A 200-null
 /// keeps the normal logged-out probe out of the browser console as an
 /// "error" (Lighthouse best-practices); protected endpoints still 401.
-async fn auth_session(MaybeUser(user): MaybeUser) -> Json<Option<SessionResponse>> {
+async fn auth_session(
+    State(state): State<AppState>,
+    MaybeUser(user): MaybeUser,
+) -> Json<Option<SessionResponse>> {
     Json(user.map(|user| SessionResponse {
         username: user.username,
+        dev_mode: state.dev_user.is_some(),
     }))
 }
 
@@ -955,6 +963,7 @@ async fn login_finish(
         ]),
         Json(SessionResponse {
             username: user.username,
+            dev_mode: state.dev_user.is_some(),
         }),
     ))
 }

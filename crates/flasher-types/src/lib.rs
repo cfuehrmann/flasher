@@ -300,6 +300,9 @@ pub type LoginFinishRequest = serde_json::Value;
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SessionResponse {
     pub username: String,
+    /// True in dev-bypass mode (`FLASHER_USER`): the UI hides the
+    /// logout button, which would be meaningless without a session.
+    pub dev_mode: bool,
 }
 
 /// Response of `GET /api/auth/bootstrap`: `registration_open` is true
@@ -500,11 +503,15 @@ mod tests {
         );
         let session = SessionResponse {
             username: "kakimena".to_owned(),
+            dev_mode: true,
         };
         assert_eq!(
             serde_json::to_string(&session)?,
-            r#"{"username":"kakimena"}"#
+            r#"{"username":"kakimena","dev_mode":true}"#
         );
+        let parsed_session: SessionResponse =
+            serde_json::from_str(r#"{"username":"kakimena","dev_mode":true}"#)?;
+        assert_eq!(parsed_session, session);
         let bootstrap = BootstrapResponse {
             registration_open: true,
             token_required: false,

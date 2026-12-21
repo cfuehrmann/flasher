@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Precompress the Trunk release bundle with Brotli quality 11 so the
+# server can hand out the `.br` sidecars verbatim via
+# `ServeDir::precompressed_br()` (issue #136). Runs on the build machine
+# only; the production host ships the sidecars inside the artifact.
+#
+# Usage: scripts/precompress-dist [dist-dir]
+# Default dist-dir: frontends/leptos/dist relative to the repo root.
+set -euo pipefail
+
+root=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+dist=${1:-"$root/frontends/leptos/dist"}
+
+brotli_bin=${BROTLI_BIN:-/usr/bin/brotli}
+if [[ ! -x $brotli_bin ]]; then
+    if command -v brotli >/dev/null 2>&1; then
+        brotli_bin=$(command -v brotli)
+    else
+        echo "ERROR: brotli not found (looked for $brotli_bin and PATH)." >&2
+        echo "       Install the brotli system package (e.g. apt install brotli)." >&2
+        exit 1
+    fi
+fi
+
+if [[ ! -d $dist ]]; then
+    echo "ERROR: dist directory not found: $dist" >&2
+    echo "       Build the frontend first (trunk build --release)." >&2
+    exit 1
+fi
+
+# Drop orphan sidecars whose source file is gone, so a stale `.br` can
+# never outlive the asset it compresses.
+while IFS= read -r -d '' sidecar; do
+    if [[ ! -f ${sidecar%.br} ]]; then
+        rm -f "$sidecar"
+    fi
+done < <(find "$dist" -type f -name '*.br' -print0)
+
+count=0
+while IFS= read -r -d '' file; do
+    rm -f "$file.br"
+    "$brotli_bin" -f -k -q 11 "$file"
+    count=$((count + 1))
+done < <(find "$dist" -type f \( -name '*.wasm' -o -name '*.js' -o -name '*.css' -o -name '*.html' \) -print0)
+
+if [[ $count -eq 0 ]]; then
+    echo "ERROR: no .wasm/.js/.css/.html files found under $dist" >&2
+    exit 1
+fi
+echo "precompressed $count file(s) in $dist (brotli -q 11 via $brotli_bin)"

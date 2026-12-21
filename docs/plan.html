@@ -93,6 +93,13 @@ dev-only, never <code>.cargo/config.toml</code>, so deploy/update stays safe wit
 <code>console_hygiene_*</code> browser tests (fresh Trunk build, CDP barrier, zero console
 errors/warnings/exceptions) plus deterministic state waits.</li>
 <li><b>Mutants --file path normalization (this PR):</b> <code>scripts/resolve-mutants-file</code> makes crate-relative and repo-root-relative paths/globs work for both <code>mutants</code> and <code>mutants-web</code>; unmatched paths fail closed via <code>--list-files</code> validation.</li>
+<li class="done"><b>Council Slice 4 / #136 (this PR):</b> Brotli-q11 precompressed release assets
+(<code>scripts/precompress-dist</code>, <code>ServeDir/ServeFile::precompressed_br()</code>),
+<code>app.css</code> inlined via Trunk (no render-blocking request), single-round-trip session probe
+(<code>SessionResponse.dev_mode</code>; <code>/api/health</code> decoupled from the restore gate),
+Lighthouse pinned at 13.9.1 with the binding score contract enforced (performance ≥88,
+accessibility/best-practices/seo 100 on all 5 pages) plus a release wasm size budget
+(raw ≤1800 KiB, <code>.br</code> ≤550 KiB).</li>
 <li class="done"><b>Docs slimming + triggered playbooks (this PR, #148 Phase 2):</b> routine
 <code>AGENTS.md</code> + this plan slimmed (history preserved in <code>plan-archive.html</code>);
 detail moved to <a href="workflows/delivery.md"><code>workflows/delivery.md</code></a> and

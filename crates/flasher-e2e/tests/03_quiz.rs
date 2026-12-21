@@ -13,7 +13,7 @@
     clippy::cast_precision_loss
 )]
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use flasher_e2e::{E2E_USER, Error, Result, TestHarness};
 use flasher_store::{CardState, NewCard, Store};
@@ -460,6 +460,39 @@ async fn add_card_creates_card_with_chosen_labels() -> Result<()> {
     Ok(())
 }
 
+/// Polls a JS boolean expression until it holds or the deadline elapses.
+async fn wait_for_js(h: &TestHarness, expr: &str, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(true) = h.eval::<bool>(expr).await {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::message(format!(
+                "timed out waiting for JS condition: {expr}"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Polls until no element matches `sel`.
+async fn wait_until_gone(h: &TestHarness, sel: &str, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let gone: bool = h.eval(&format!("!document.querySelector({sel:?})")).await?;
+        if gone {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::message(format!(
+                "{sel} still present after {timeout:?}"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Sets exactly the given labels checked in a label filter (union
 /// semantics), clicking like a user: open the panel, toggle each
 /// checkbox into the wanted state, close via the backdrop (same helper
@@ -488,14 +521,29 @@ async fn set_label_filter(h: &TestHarness, id_prefix: &str, only: &[&str]) -> Re
             continue;
         }
         let want = only.contains(&name);
+        wait_for_js(
+            h,
+            &format!(
+                "document.querySelector('{box_sel}')?.checked === !!document.querySelector('#{id_prefix}-selected-{name}')"
+            ),
+            TIMEOUT,
+        )
+        .await?;
         let is = h
             .eval::<bool>(&format!("document.querySelector('{box_sel}').checked"))
             .await?;
         if is != want {
             h.click(&box_sel).await?;
+            let badge_sel = format!("#{id_prefix}-selected-{name}");
+            if want {
+                h.wait_for_selector(&badge_sel, TIMEOUT).await?;
+            } else {
+                wait_until_gone(h, &badge_sel, TIMEOUT).await?;
+            }
         }
     }
-    h.click(".label-filter-backdrop").await
+    h.click(".label-filter-backdrop").await?;
+    wait_until_gone(h, ".label-filter-panel", TIMEOUT).await
 }
 
 /// The quiz's label filter (owner decision 2026-08-01): selects which

@@ -275,11 +275,25 @@ async fn set_label_filter(h: &TestHarness, id_prefix: &str, only: &[&str]) -> Re
             continue;
         }
         let want = only.contains(&name);
+        wait_for_js(
+            h,
+            &format!(
+                "document.querySelector('{box_sel}')?.checked === !!document.querySelector('#{id_prefix}-selected-{name}')"
+            ),
+            TIMEOUT,
+        )
+        .await?;
         let is = h
             .eval::<bool>(&format!("document.querySelector('{box_sel}').checked"))
             .await?;
         if is != want {
             h.click(&box_sel).await?;
+            let badge_sel = format!("#{id_prefix}-selected-{name}");
+            if want {
+                h.wait_for_selector(&badge_sel, TIMEOUT).await?;
+            } else {
+                wait_until_gone(h, &badge_sel, TIMEOUT).await?;
+            }
         }
     }
     h.click(".label-filter-backdrop").await?;
@@ -314,6 +328,22 @@ async fn wait_for_groom_settled(h: &TestHarness) -> Result<()> {
 async fn persisted_labels(h: &TestHarness, key: &str) -> Result<String> {
     h.eval::<String>(&format!("localStorage.getItem('{key}') ?? ''"))
         .await
+}
+
+/// Polls a JS boolean expression until it holds or the deadline elapses.
+async fn wait_for_js(h: &TestHarness, expr: &str, timeout: Duration) -> Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(true) = h.eval::<bool>(expr).await {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::message(format!(
+                "timed out waiting for JS condition: {expr}"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 /// Polls until no element matches `sel` (row/badge/modal removal).
@@ -1167,10 +1197,17 @@ async fn created_card_is_quizzable_until_filtered_out() -> Result<()> {
     h.screenshot("04_groom/cross-quizzable").await?;
 
     // Deselecting it ends the quiz.
+    wait_for_js(
+        &h,
+        "document.querySelector('#quiz-label-grammar')?.checked === !!document.querySelector('#quiz-selected-grammar')",
+        TIMEOUT,
+    )
+    .await?;
     h.click("#quiz-label-grammar").await?;
-    h.click(".label-filter-backdrop").await?;
     h.wait_for_text("#quiz-done", "no due cards match", TIMEOUT)
         .await?;
+    h.click(".label-filter-backdrop").await?;
+    wait_until_gone(&h, ".label-filter-panel", TIMEOUT).await?;
     Ok(())
 }
 
