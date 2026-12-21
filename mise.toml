@@ -70,12 +70,16 @@ cargo build --release --workspace
 
 # Static checks + tests for the root workspace. `rust-gate` stays
 # Chrome-free; the leptos ssr tests live in `web-gate` (not duplicated here).
-# Fail-fast order: cheapest zero-compile checks first.
+# Fail-fast order: cheapest zero-compile checks first. `cargo fmt --check`
+# leads because it enforces formatting even on checkouts without git hooks
+# installed; do not drop it (the pre-commit hook is only belt-and-braces).
 [tasks.rust-gate]
-description = "Root workspace checks (machete, deny, mutants-check, script tests, clippy, nextest)"
+description = "Root workspace checks (fmt, machete, deny, mutants-check, script tests, clippy, nextest)"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
+# (0) Format check (fail-fast, zero-compile; see note above this task).
+cargo fmt --all -- --check
 # (1) Unused-dependency check. The leptos frontend is a detached cargo
 # workspace, so it needs its own machete run in a subshell.
 cargo machete
@@ -101,14 +105,17 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo nextest run --workspace
 '''
 
-# Leptos checks in fail-fast order: clippy on both frontend targets first
-# (cheap, catches lint failures before the slow builds), then the ssr host
-# tests, then the trunk wasm bundle and its size budget.
+# Leptos checks in fail-fast order: `cargo fmt --check` first (enforces
+# formatting even on checkouts without git hooks installed; do not drop
+# it), then clippy on both frontend targets (cheap, catches lint failures
+# before the slow builds), then the ssr host tests, then the trunk wasm
+# bundle and its size budget.
 [tasks.web-gate]
-description = "Web fail-fast: wasm+ssr clippy, ssr tests, trunk build, size budget"
+description = "Web fail-fast: fmt, wasm+ssr clippy, ssr tests, trunk build, size budget"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
+cargo fmt --manifest-path frontends/leptos/Cargo.toml -- --check
 cargo clippy --manifest-path frontends/leptos/Cargo.toml --all-targets --target wasm32-unknown-unknown -- -D warnings
 cargo clippy --manifest-path frontends/leptos/Cargo.toml --no-default-features --features ssr --all-targets -- -D warnings
 cargo nextest run --manifest-path frontends/leptos/Cargo.toml --no-default-features --features ssr
@@ -163,7 +170,10 @@ fi
 '''
 
 # Full gate: web first (fast failure on frontend breakage), then rust,
-# then the browser e2e suite. `rust-gate` stays Chrome-free.
+# then the browser e2e suite. `rust-gate` stays Chrome-free. Invoked
+# explicitly rather than inside scripts/pre-commit to avoid double-gating
+# and allow blast-radius-aware verification; see scripts/pre-commit for
+# the full rationale.
 # Output is teed to test-output/gate-<timestamp>.log; gate-latest.log symlinks to it.
 # The verdict line (HEAD SHA, duration, pass/fail) is emitted INSIDE the teed
 # pipeline so retained logs are self-describing.

@@ -35,10 +35,14 @@ lists tasks. `mise.toml` + `mise.lock` pin tools; after changing `[tools]`, run
 - `mise run server`: Trunk + axum at http://localhost:3000; development-only
   auth bypass uses `FLASHER_USER`.
 - `mise run fmt`: format both workspaces.
-- **`mise run gate`: required green before every commit.** Fail-fast
-  `web-gate` (wasm/ssr clippy + nextest, Trunk, wasm budget), `rust-gate`
-  (both workspaces' machete/deny, `mutants-check`, script tests, root clippy
-  `-D warnings`/nextest), then `e2e`. Latest log: `test-output/gate-latest.log`.
+- **`mise run gate`: required green before PR/merge for app changes.**
+  Fail-fast `fmt --check` in `web-gate` (then wasm/ssr clippy + nextest,
+  Trunk, wasm budget) and `rust-gate` (`fmt --check`, both workspaces'
+  machete/deny, `mutants-check`, script tests, root clippy `-D warnings`/
+  nextest), then `e2e`. Latest log: `test-output/gate-latest.log`.
+  `scripts/pre-commit` runs only fast `fmt` + `mutants-check` (~1 s;
+  docs-only skips), so `git commit` never double-gates — run `mise run
+  gate` explicitly.
 - `mise run e2e [-- <nextest args>]`: browser tests with prebuilt server;
   `mise run screenshots`: desktop/mobile PNGs; `mise run lighthouse`: page audits.
 - `mise run console-check`: `console_hygiene_*` only — fresh Trunk build,
@@ -92,7 +96,7 @@ change; cap fix rounds at 2. Never skip review or mutation because "small".
 For a feature: read this file + lean `docs/plan.html`, mark work in progress,
 implement the vertical slice, then follow `docs/workflows/delivery.md` for
 checks, CV/Lighthouse, review, PR, and deploy. Finish with a concise done entry.
-Never bypass the pre-commit gate. Merge only with
+Never bypass the pre-commit hook or skip required verification. Merge only with
 `gh pr merge <n> --squash --delete-branch`.
 
 ## Code, data, and security invariants
