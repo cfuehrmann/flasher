@@ -2,10 +2,10 @@
 # Pre-commit hook: this IS the CI. Docs-only commits skip the gate.
 set -euo pipefail
 
-# Git exports these for hooks; leaving them set breaks cargo/git subshells
-# when the repo is used from a linked worktree (worktree hazard).
-unset GIT_DIR GIT_INDEX_FILE GIT_WORK_TREE || true
-
+# Keep GIT_DIR/GIT_INDEX_FILE/GIT_WORK_TREE intact for the hook's own git
+# queries: `git commit --only` supplies a temporary index via GIT_INDEX_FILE.
+# Only the child mise invocations are sanitized below so nested git/cargo/e2e
+# commands stay isolated from the hook's git env, even in linked worktrees.
 cd "$(git rev-parse --show-toplevel)"
 
 staged="$(git diff --cached --name-only --diff-filter=ACMR)"
@@ -33,7 +33,7 @@ for p in "${staged_paths[@]}"; do
     fi
 done
 
-mise run fmt
+env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE mise run fmt
 
 fmt_modified_partial=()
 for p in "${staged_paths[@]}"; do
@@ -47,14 +47,15 @@ for p in "${staged_paths[@]}"; do
     fi
 done
 if ((${#fmt_modified_partial[@]})); then
-    echo "pre-commit: cargo fmt modified partially staged files; they were NOT restaged — re-stage them manually:" >&2
+    echo "pre-commit: cargo fmt modified partially staged files; aborting commit — review and stage the formatted hunks, then re-commit:" >&2
     printf '  %s\n' "${fmt_modified_partial[@]}" >&2
+    exit 1
 fi
 
 # Every non-docs commit runs the full gate. The frontend is a detached cargo
 # workspace, so a breaking change in crates/flasher-{types,core,...} can pass
 # rust-gate while breaking web-gate; rust-gate also skips the browser e2e suite.
-if ! mise run gate; then
+if ! env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE mise run gate; then
     echo "pre-commit: gate FAILED — full log: test-output/gate-latest.log" >&2
     exit 1
 fi

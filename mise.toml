@@ -152,9 +152,25 @@ head_sha=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
     fi
     exit "$status"
 } 2>&1 | tee "$log"
-status=${PIPESTATUS[0]}
-ln -sf "$(basename "$log")" test-output/gate-latest.log
-exit "$status"
+status=${PIPESTATUS[0]} tee_status=${PIPESTATUS[1]}
+ln_status=0
+ln -sf "$(basename "$log")" test-output/gate-latest.log || ln_status=$?
+if [[ $tee_status -ne 0 ]]; then
+    echo "gate: failed to write gate log via tee (exit $tee_status)" >&2
+fi
+if [[ $ln_status -ne 0 ]]; then
+    echo "gate: failed to update test-output/gate-latest.log symlink (exit $ln_status)" >&2
+fi
+if [[ $status -ne 0 || $tee_status -ne 0 || $ln_status -ne 0 ]]; then
+    if [[ $status -ne 0 ]]; then
+        exit "$status"
+    fi
+    if [[ $tee_status -ne 0 ]]; then
+        exit "$tee_status"
+    fi
+    exit "$ln_status"
+fi
+exit 0
 '''
 
 [tasks.fmt]

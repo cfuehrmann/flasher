@@ -38,6 +38,7 @@ class PreCommitTests(unittest.TestCase):
         self.repo = root / "repo"
         self.bin = root / "bin"
         self.mise_log = root / "mise.log"
+        self.mise_env_log = root / "mise-env.log"
         (self.repo / "scripts").mkdir(parents=True)
         self.bin.mkdir()
         hook = self.repo / "scripts" / "pre-commit"
@@ -47,6 +48,9 @@ class PreCommitTests(unittest.TestCase):
         run_git(self.repo, "config", "user.email", "test@example.invalid")
         run_git(self.repo, "config", "user.name", "Test")
         (self.repo / "README.md").write_text("seed\n")
+        core_lib = self.repo / "crates" / "flasher-core" / "src" / "lib.rs"
+        core_lib.parent.mkdir(parents=True)
+        core_lib.write_text("// seed\n")
         run_git(self.repo, "add", ".")
         run_git(self.repo, "commit", "-qm", "init")
 
@@ -55,6 +59,9 @@ class PreCommitTests(unittest.TestCase):
             """#!/usr/bin/env bash
 set -euo pipefail
 printf '%s\\n' "$*" >> "$MISE_LOG"
+printf 'GIT_DIR=%s GIT_INDEX_FILE=%s GIT_WORK_TREE=%s\\n' \\
+    "${GIT_DIR-<unset>}" "${GIT_INDEX_FILE-<unset>}" "${GIT_WORK_TREE-<unset>}" \\
+    >> "${MISE_ENV_LOG:-/dev/null}"
 case "${1:-} ${2:-}" in
     "run fmt")
         if [[ -n "${MISE_FMT_TOUCH:-}" && -f "$MISE_FMT_TOUCH" ]]; then
@@ -133,12 +140,45 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("pre-commit: gate FAILED", result.stderr)
 
-    def test_partial_staging_not_swept_by_fmt(self):
+    def test_commit_only_path_runs_gate_and_sanitizes_mise_env(self):
+        self.stage_file("README.md", "updated\n")
+        core_rel = "crates/flasher-core/src/lib.rs"
+        core = self.repo / core_rel
+        core.write_text("// unstaged change\n")
+        hooks_dir = self.repo / ".git" / "hooks"
+        hooks_dir.mkdir(exist_ok=True)
+        hook = hooks_dir / "pre-commit"
+        shutil.copy2(SCRIPTS / "pre-commit", hook)
+        hook.chmod(0o755)
+        env = dict(os.environ)
+        env["PATH"] = f"{self.bin}:{env['PATH']}"
+        env["MISE_LOG"] = str(self.mise_log)
+        env["MISE_ENV_LOG"] = str(self.mise_env_log)
+        result = subprocess.run(
+            ["git", "commit", "--only", "-m", "only core", core_rel],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.mise_calls()
+        self.assertIn("run gate", calls)
+        self.assertNotIn("docs-only", result.stdout)
+        env_lines = self.mise_env_log.read_text().splitlines()
+        self.assertGreaterEqual(len(env_lines), 2)
+        for line in env_lines:
+            self.assertEqual(
+                line,
+                "GIT_DIR=<unset> GIT_INDEX_FILE=<unset> GIT_WORK_TREE=<unset>",
+            )
+
+    def test_partial_staging_fmt_aborts_without_sweeping(self):
         rel = "crates/flasher-store/src/lib.rs"
         path = self.stage_file(rel, "staged\n")
         path.write_text("staged\nunstaged\n")
         result = self.run_hook({"MISE_FMT_TOUCH": str(path)})
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotEqual(result.returncode, 0)
         indexed = subprocess.run(
             ["git", "show", f":{rel}"],
             cwd=self.repo,
@@ -149,7 +189,9 @@ esac
         self.assertEqual(indexed, "staged\n")
         self.assertIn("unstaged", path.read_text())
         self.assertIn("// fmt", path.read_text())
-        self.assertIn("NOT restaged", result.stderr)
+        self.assertIn(rel, result.stderr)
+        self.assertIn("re-commit", result.stderr)
+        self.assertNotIn("run gate", self.mise_calls())
 
 
 class GateLogTests(unittest.TestCase):
@@ -189,9 +231,11 @@ run = '''{gate_body}'''
 """
         )
 
-    def run_gate(self):
+    def run_gate(self, extra_env=None):
         env = dict(os.environ)
         env.pop("MISE_LOG", None)
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
             [self.mise, "run", "gate"],
             cwd=self.repo,
@@ -229,6 +273,19 @@ run = '''{gate_body}'''
     def test_rust_gate_uses_hide_inclusion_graph_for_both_deny_runs(self):
         body = self.tasks["rust-gate"]["run"]
         self.assertEqual(body.count("cargo deny check --hide-inclusion-graph"), 2)
+
+    def test_gate_fails_when_tee_fails(self):
+        self.write_gate_config()
+        stub_bin = Path(self.tmp.name) / "stub-bin"
+        stub_bin.mkdir()
+        tee = stub_bin / "tee"
+        tee.write_text("#!/usr/bin/env bash\ncat >/dev/null\nexit 42\n")
+        tee.chmod(0o755)
+        result = self.run_gate(
+            {"PATH": f"{stub_bin}:{os.environ['PATH']}"}
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("tee", result.stderr)
 
 
 if __name__ == "__main__":
