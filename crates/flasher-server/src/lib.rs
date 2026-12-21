@@ -681,7 +681,8 @@ fn is_hashed_asset(path: &str) -> bool {
     hash.len() >= 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Serve the application on `listener` until ctrl-c (graceful shutdown).
+/// Serve the application on `listener` until ctrl-c or, on Unix,
+/// `SIGTERM` (graceful shutdown).
 ///
 /// # Errors
 ///
@@ -691,14 +692,47 @@ pub async fn serve(
     dist_dir: PathBuf,
     state: AppState,
 ) -> std::io::Result<()> {
-    axum::serve(listener, app(dist_dir, state))
+    let store = state.store.clone();
+    let result = axum::serve(listener, app(dist_dir, state))
         .with_graceful_shutdown(shutdown_signal())
-        .await
+        .await;
+    // Await the pool close so every SQLite worker runs `sqlite3_close`
+    // (checkpointing the WAL) before `serve` returns and the process
+    // can exit; merely dropping the store would not wait for it.
+    store.close().await;
+    result
 }
 
 async fn shutdown_signal() {
-    if let Err(err) = tokio::signal::ctrl_c().await {
-        tracing::error!(%err, "failed to listen for ctrl-c");
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    result = tokio::signal::ctrl_c() => {
+                        if let Err(err) = result {
+                            tracing::error!(%err, "failed to listen for ctrl-c");
+                        }
+                    }
+                    _ = terminate.recv() => {
+                        tracing::info!("SIGTERM received; shutting down gracefully");
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::error!(%err, "failed to listen for SIGTERM; falling back to ctrl-c");
+                if let Err(err) = tokio::signal::ctrl_c().await {
+                    tracing::error!(%err, "failed to listen for ctrl-c");
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::error!(%err, "failed to listen for ctrl-c");
+        }
     }
 }
 
