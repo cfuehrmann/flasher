@@ -9,8 +9,13 @@ kimi-code on the server.
 **Read this first — the shape of the work:**
 - **Part A (one-time, ~15 min):** server setup, data migration, account
   claim. Done once, never repeated.
-- **Part B (every update):** one command — `ssh root@116.203.151.104
-  /opt/flasher/update.sh`.
+- **Part B (every update):** normal deployment is a prebuilt artifact built
+  and shipped from a development machine with `deploy/build-artifact.sh
+  --ship`; the server-side entry point is `sudo /opt/flasher/update.sh
+  --artifact <file>` and the server stays toolchain-free.
+- **Fallback only:** running `/opt/flasher/update.sh` with no argument does a
+  `git pull` + source build on a host that has Rust/Trunk; it is not how
+  production is deployed.
 
 ---
 
@@ -22,17 +27,19 @@ kimi-code on the server.
 - Bootstrap token (one-time): `openssl rand -hex 24`.
 - Read "How single-user works" at the bottom before A6.
 
-### A1. Source on the server — [laptop + server]
+### A1. Source and deploy files on the server — [laptop + server]
 
-`update.sh` (Part B) works via `git pull`, so the source must be a real
-clone, not a tarball. The repo is public, so use the credential-free HTTPS
-remote (pulls need no key as any user; pushes happen from the laptop):
+Normal artifact deployments never pull or build on the server. A checkout is
+only needed once to obtain the `deploy/` files (unit, updater, Caddyfile) and,
+for the fallback-only source path, to have a build tree in place. The repo is
+public, so use the credential-free HTTPS remote (pulls need no key as any
+user; pushes happen from the laptop):
 
 ```sh
 # laptop: push the repo (once)
 git push origin master
 
-# server:
+# server: clone once for deploy/ files; normal updates never pull or build here
 git clone https://github.com/cfuehrmann/flasher.git /opt/flasher/src
 ```
 
@@ -160,8 +167,9 @@ development machine (Part B).
 The build happens on a **development machine**, not on the server: the server
 has no Rust/Trunk toolchain (by design — it has 4 cores and a small disk). The
 artifact carries the `flasher` and `flasher-migrate` binaries plus the frontend
-dist, and the server-side updater stages them, keeps the previous release for
-rollback, restarts, and health-checks:
+dist, and the server-side updater stages them, snapshots the previous release,
+swaps with an armed rollback trap, restarts, and health-checks both
+`/api/health` and the served app root:
 
 ```sh
 deploy/build-artifact.sh --ship        # build here, scp, install, restart, verify
@@ -200,8 +208,38 @@ manual scp/ssh pair. The server-side entry point is
 
 The updater still supports a source build in place (`sudo /opt/flasher/update.sh`
 with no argument: `git pull --ff-only`, `cargo build`, `trunk build`) for a
-reproducible rebuild on a host that does have a toolchain; it is not how
-production is deployed.
+reproducible rebuild on a host that does have a toolchain; it is a
+**fallback-only** path, not how production is deployed.
+
+### Rollback and database migrations
+
+`update.sh` is transactional for the binaries and frontend. It snapshots the
+current release into `/opt/flasher/.prev`, then arms an automatic rollback
+trap immediately before touching the live tree. Any failure during the
+binary/dist swap, `systemctl restart flasher`, or the health gate (`GET
+/api/health` must return 200 and `GET /` must return 200 HTML containing the
+Flasher app title) restores the **complete** previous `flasher`,
+`flasher-migrate`, and `dist/` release, restarts the previous service, and
+exits non-zero. A successful health check disarms the trap and removes the
+old `dist.old` copy.
+
+**Rollback never restores the database automatically.** A new release may
+already have served writes, and silently swapping the database back would
+discard them. The server backs up the database before every schema migration
+into `/var/lib/flasher/backups/`. If you must undo a schema migration, restore
+a pre-migration backup explicitly and offline. If the previous release is
+still in `/opt/flasher/.prev`, restore its binaries and `dist/` back (or rerun
+the previous artifact) before starting the service:
+
+```sh
+sudo systemctl stop flasher
+# pick the pre-migration backup from /var/lib/flasher/backups/, then:
+sudo install -o flasher -g flasher -m 640 /path/to/pre-migration-backup.db \
+    /var/lib/flasher/flasher.db
+sudo rm -f /var/lib/flasher/flasher.db-wal /var/lib/flasher/flasher.db-shm
+sudo systemctl start flasher
+curl -fsS http://127.0.0.1:3000/api/health
+```
 
 **Planned: build in CI.** The end state is that GitHub Actions builds these
 artifacts and the server pulls them, so neither a developer machine nor a

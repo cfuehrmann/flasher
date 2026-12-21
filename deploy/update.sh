@@ -14,13 +14,36 @@
 #   bin/flasher-migrate    the migration binary
 #   dist/                  the built Leptos frontend
 #
-# SOURCE DEPLOYMENTS — supported for a rebuild in place, but they need a
-# toolchain on this host and are not how production is deployed:
+# Source deployments are fallback-only: they rebuild in place, need a
+# toolchain on this host, and are not how production is deployed:
 #   update.sh              git pull --ff-only from origin, then build
-set -euo pipefail
+#
+# Transactional rollback: once the current release is snapshotted into
+# $APP/.prev, any failure while swapping binaries/dist, restarting the
+# service, or passing the health gate restores the complete previous
+# release and exits non-zero. The database is NEVER restored automatically.
+#
+# Optional overrides (safe production defaults shown):
+#   FLASHER_APP_DIR             ($APP, default /opt/flasher)
+#   FLASHER_SRC_DIR             (default $FLASHER_APP_DIR/src)
+#   FLASHER_SYSTEMCTL_BIN       (default systemctl)
+#   FLASHER_JOURNALCTL_BIN      (default journalctl)
+#   FLASHER_CURL_BIN            (default curl)
+#   FLASHER_HEALTH_URL          (default http://127.0.0.1:3000/api/health)
+#   FLASHER_ROOT_URL            (default http://127.0.0.1:3000/)
+#   FLASHER_HEALTH_ATTEMPTS     (default 30)
+#   FLASHER_HEALTH_INTERVAL     (default 1 second)
+set -Eeuo pipefail
 
-SRC=/opt/flasher/src
-APP=/opt/flasher
+APP=${FLASHER_APP_DIR:-/opt/flasher}
+SRC=${FLASHER_SRC_DIR:-$APP/src}
+SYSTEMCTL=${FLASHER_SYSTEMCTL_BIN:-systemctl}
+JOURNALCTL=${FLASHER_JOURNALCTL_BIN:-journalctl}
+CURL=${FLASHER_CURL_BIN:-curl}
+HEALTH_URL=${FLASHER_HEALTH_URL:-http://127.0.0.1:3000/api/health}
+ROOT_URL=${FLASHER_ROOT_URL:-http://127.0.0.1:3000/}
+HEALTH_ATTEMPTS=${FLASHER_HEALTH_ATTEMPTS:-30}
+HEALTH_INTERVAL=${FLASHER_HEALTH_INTERVAL:-1}
 
 ARTIFACT=
 if [[ ${1:-} == --artifact ]]; then
@@ -33,10 +56,59 @@ if [[ ${1:-} == --artifact ]]; then
 fi
 
 revision=unknown
-src_bin= src_migrate= src_dist=
+src_bin='' src_migrate='' src_dist=''
 work=
-cleanup() { [[ -n $work ]] && rm -rf "$work"; }
+ROLLBACK_ARMED=0
+DEPLOY_SUCCEEDED=0
+
+# shellcheck disable=SC2329 # invoked via EXIT trap
+cleanup() {
+    if [[ -n ${work:-} ]]; then
+        rm -rf "$work"
+    fi
+}
 trap cleanup EXIT
+
+rollback() {
+    if [[ ${ROLLBACK_ARMED:-0} -ne 1 || ${DEPLOY_SUCCEEDED:-0} -eq 1 ]]; then
+        return 0
+    fi
+    ROLLBACK_ARMED=0
+    trap - ERR
+    local rollback_failed=0
+    echo "ERROR: deployment failed; rolling back to previous release (binaries + dist only)" >&2
+    for f in flasher flasher-migrate; do
+        if [[ -f $APP/.prev/$f ]]; then
+            if ! cp -a "$APP/.prev/$f" "$APP/$f"; then
+                echo "ERROR: failed to restore $APP/$f" >&2
+                rollback_failed=1
+            fi
+        fi
+    done
+    if [[ -d $APP/.prev/dist ]]; then
+        if ! rm -rf "$APP/dist" || ! cp -a "$APP/.prev/dist" "$APP/dist"; then
+            echo "ERROR: failed to restore $APP/dist" >&2
+            rollback_failed=1
+        fi
+    fi
+    rm -rf "$APP/dist.old" || true
+    if "$SYSTEMCTL" restart flasher; then
+        echo "rolled back to previous release" >&2
+    else
+        echo "WARNING: previous release files restored but '$SYSTEMCTL restart flasher' failed" >&2
+    fi
+    if [[ $rollback_failed -ne 0 ]]; then
+        echo "ERROR: rollback could not restore every file; inspect $APP/.prev" >&2
+    fi
+    echo "NOTE: rollback does not restore the database; restore a backup explicitly if a schema migration must be undone" >&2
+}
+
+# shellcheck disable=SC2329 # invoked via ERR trap
+on_err() {
+    local status=$?
+    rollback
+    exit "$status"
+}
 
 if [[ -n $ARTIFACT ]]; then
     work=$(mktemp -d)
@@ -98,32 +170,49 @@ for f in flasher flasher-migrate; do
 done
 [[ -d $APP/dist ]] && cp -a "$APP/dist" "$APP/.prev/dist"
 
+# Arm the rollback trap immediately before the first live-tree mutation.
+# Any failure from here until success restores the complete previous
+# binaries + dist and exits non-zero.
+ROLLBACK_ARMED=1
+trap 'on_err' ERR
+
 mv -f "$APP/.flasher.new" "$APP/flasher"
 mv -f "$APP/.flasher-migrate.new" "$APP/flasher-migrate"
 rm -rf "$APP/dist.old"
 if [[ -d $APP/dist ]]; then mv "$APP/dist" "$APP/dist.old"; fi
 mv "$APP/.dist.new" "$APP/dist"
 
-systemctl restart flasher
+"$SYSTEMCTL" restart flasher
 
-# Health gate: on failure restore the previous release and restart it.
-for _ in $(seq 1 30); do
-    if curl -fsS http://127.0.0.1:3000/api/health > /dev/null 2>&1; then
-        rm -rf "$APP/dist.old"
-        echo "flasher $revision is up"
-        exit 0
+health_check() {
+    "$CURL" -fsS --max-time 5 "$HEALTH_URL" >/dev/null 2>&1 || return 1
+    local body
+    body=$("$CURL" -fsS --max-time 5 "$ROOT_URL" 2>/dev/null) || return 1
+    [[ $body == *"<title>Flasher</title>"* ]] || return 1
+}
+
+# Health gate: both /api/health and the served app root must succeed.
+healthy=0
+for ((attempt = 1; attempt <= HEALTH_ATTEMPTS; attempt++)); do
+    if health_check; then
+        healthy=1
+        break
     fi
-    sleep 1
+    if (( attempt < HEALTH_ATTEMPTS )); then
+        sleep "$HEALTH_INTERVAL"
+    fi
 done
 
-echo "ERROR: flasher did not become healthy after restart; rolling back" >&2
-journalctl -u flasher -n 30 --no-pager >&2 || true
-for f in flasher flasher-migrate; do
-    [[ -f $APP/.prev/$f ]] && cp -a "$APP/.prev/$f" "$APP/$f"
-done
-if [[ -d $APP/.prev/dist ]]; then
-    rm -rf "$APP/dist"
-    cp -a "$APP/.prev/dist" "$APP/dist"
+if [[ $healthy -ne 1 ]]; then
+    echo "ERROR: flasher did not become healthy after restart; rolling back" >&2
+    "$JOURNALCTL" -u flasher -n 30 --no-pager >&2 || true
+    rollback
+    exit 1
 fi
-systemctl restart flasher || true
-exit 1
+
+DEPLOY_SUCCEEDED=1
+ROLLBACK_ARMED=0
+trap - ERR
+rm -rf "$APP/dist.old" || true
+echo "flasher $revision is up"
+exit 0
