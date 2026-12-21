@@ -44,7 +44,7 @@ every page: performance ≥88; accessibility, best practices, SEO 100. Substanti
 ## Commit, PR, and deploy
 
 Mark the lean plan done in one/two lines; older detail belongs in the archive.
-For app changes, commit/PR only with a green explicit `mise run gate`
+For app changes, PR/merge only with a green explicit `mise run gate`
 (pre-commit itself runs only fast `fmt` + `mutants-check`); never bypass the
 pre-commit hook or skip required verification, and never commit `flasher.db`,
 `backups/`, or `mutants.out*`. Merge with
