@@ -14,7 +14,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["csr"]
-csr = ["leptos/csr"]
+csr = ["leptos/csr", "dep:gloo-net", "dep:console_error_panic_hook"]
 ssr = ["leptos/ssr"]
 
 # Same lint profile as the root workspace (frontends/leptos is detached,
@@ -37,8 +37,9 @@ leptos = { version = "=0.8.22" }
 # otherwise the wasm ABI between generated glue and lib may diverge.
 wasm-bindgen = { version = "=0.2.129" }
 # default-features = false drops unneeded gloo-net modules; `http` is the
-# fetch wrapper and `json` its serde request/response bodies.
-gloo-net = { version = "0.7", default-features = false, features = ["http", "json"] }
+# fetch wrapper and `json` its serde request/response bodies. Optional so the
+# SSR build does not carry (or warn about) a CSR-only dependency.
+gloo-net = { version = "0.7", default-features = false, features = ["http", "json"], optional = true }
 # Exact pin: must match the wasm-bindgen ABI pin above (js-sys releases
 # move in lockstep with wasm-bindgen). Used only for the browser clock
 # (js_sys::Date::now) behind the groom tab's "due now" label — formatting
@@ -81,7 +82,7 @@ web-sys = { version = "=0.3.106", features = [
 # Awaits the Promise returned by navigator.credentials.create/get. Part of
 # the wasm-bindgen project; exact pin to match the ABI pin above.
 wasm-bindgen-futures = { version = "=0.4.79" }
-console_error_panic_hook = "0.1"
+console_error_panic_hook = { version = "0.1", optional = true }
 # Card-content rendering (Phase 4A): pulldown-cmark parses GFM in wasm.
 # default-features off drops the `getopts` CLI helper; `html` is the
 # HTML emitter. GFM tables and `$`/`$$` math are runtime Options flags,
