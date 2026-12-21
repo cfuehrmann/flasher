@@ -55,6 +55,10 @@ only in `mise.toml` (dev-only), not `.cargo/config.toml`, so fallback
 `deploy/update.sh` source builds do not require it. Trunk 0.22
 auto-downloads the `wasm-bindgen-cli` matching
 `frontends/leptos/Cargo.lock`, so no separate install is needed.
+Release builds also need the system `brotli` binary
+(`/usr/bin/brotli`, e.g. `apt install brotli`): `scripts/precompress-dist`
+writes the q11 `.br` sidecars the server serves precompressed, and it
+fails loudly when brotli is missing. It is deliberately not a mise pin.
 
 ```sh
 mise install   # once per machine; [tool_config] locked keeps project tools on the lockfile

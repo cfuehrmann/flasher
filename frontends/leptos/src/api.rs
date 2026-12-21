@@ -682,29 +682,20 @@ fn notify_unauthorized() {
     });
 }
 
-/// `GET /api/auth/session` — `Ok(Some(username))` with a valid session,
+/// `GET /api/auth/session` — `Ok(Some(session))` with a valid session,
 /// `Ok(None)` on 200 `null` (the normal logged-out signal, no error).
-///
-/// `send_credentials = false` suppresses cookies; in dev-bypass mode the
-/// endpoint still answers with the user, in auth mode with `null` — that
-/// is how the UI tells the two modes apart without a dedicated indicator.
+/// The response carries `username` and `dev_mode` in one round trip.
 #[cfg(feature = "csr")]
-pub async fn session(send_credentials: bool) -> Result<Option<String>, String> {
-    let request = gloo_net::http::Request::get("/api/auth/session");
-    let request = if send_credentials {
-        request
-    } else {
-        request.credentials(web_sys::RequestCredentials::Omit)
-    };
-    let response = request.send().await.map_err(|err| err.to_string())?;
+pub async fn session() -> Result<Option<flasher_types::SessionResponse>, String> {
+    let response = gloo_net::http::Request::get("/api/auth/session")
+        .send()
+        .await
+        .map_err(|err| err.to_string())?;
     match response.status() {
-        200 => {
-            let session = response
-                .json::<Option<flasher_types::SessionResponse>>()
-                .await
-                .map_err(|err| err.to_string())?;
-            Ok(session.map(|session| session.username))
-        }
+        200 => response
+            .json::<Option<flasher_types::SessionResponse>>()
+            .await
+            .map_err(|err| err.to_string()),
         _ => Err(error_message(response).await),
     }
 }
@@ -712,7 +703,7 @@ pub async fn session(send_credentials: bool) -> Result<Option<String>, String> {
 /// `session` (ssr stub, never called).
 #[cfg(not(feature = "csr"))]
 #[allow(clippy::unused_async, dead_code)]
-pub async fn session(_send_credentials: bool) -> Result<Option<String>, String> {
+pub async fn session() -> Result<Option<flasher_types::SessionResponse>, String> {
     Err(SSR_STUB_ERROR.to_owned())
 }
 

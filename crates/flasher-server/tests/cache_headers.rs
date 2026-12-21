@@ -19,6 +19,17 @@ async fn start() -> Result<(String, ServerHandle), Box<dyn std::error::Error>> {
         dist.join("flasher-leptos-c37081118a308d1d.js"),
         "// hashed bundle\n",
     )?;
+    // A hashed wasm asset with a precompressed Brotli sidecar (the
+    // release pipeline writes real q11 output; the server serves the
+    // sidecar verbatim, so stand-in bytes prove the serving contract).
+    std::fs::write(
+        dist.join("flasher-leptos-c37081118a308d1d_bg.wasm"),
+        b"plain-wasm-bytes",
+    )?;
+    std::fs::write(
+        dist.join("flasher-leptos-c37081118a308d1d_bg.wasm.br"),
+        b"precompressed-br-bytes",
+    )?;
 
     let store = Store::connect_in_memory().await?;
     let user = store.upsert_user("test").await?;
@@ -77,6 +88,59 @@ async fn cache_control_matches_the_response_class() -> TestResult {
     let resp = reqwest::get(format!("{base}/robots.txt")).await?;
     assert_eq!(resp.status(), 200);
     assert_eq!(cache_control(&resp)?, "public, max-age=3600");
+
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn precompressed_br_hashed_asset_serves_sidecar_verbatim() -> TestResult {
+    let (base, server) = start().await?;
+    let client = reqwest::Client::new();
+    let url = format!("{base}/flasher-leptos-c37081118a308d1d_bg.wasm");
+
+    // A client accepting Brotli gets the exact precompressed sidecar
+    // bytes (never double-compressed by the fallback CompressionLayer),
+    // the wasm content type, and the immutable year-long cache.
+    let resp = client
+        .get(&url)
+        .header(reqwest::header::ACCEPT_ENCODING, "br")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .ok_or("no Content-Encoding")?
+            .to_str()?,
+        "br"
+    );
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .ok_or("no Content-Type")?
+            .to_str()?,
+        "application/wasm"
+    );
+    assert_eq!(cache_control(&resp)?, "public, max-age=31536000, immutable");
+    assert_eq!(resp.bytes().await?, b"precompressed-br-bytes".as_slice());
+
+    // A client without Brotli support still gets the plain asset,
+    // cleanly and unencoded.
+    let resp = client
+        .get(&url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200);
+    assert!(
+        resp.headers()
+            .get(reqwest::header::CONTENT_ENCODING)
+            .is_none_or(|value| value != "br"),
+        "identity-only client must not receive br encoding"
+    );
+    assert_eq!(cache_control(&resp)?, "public, max-age=31536000, immutable");
+    assert_eq!(resp.bytes().await?, b"plain-wasm-bytes".as_slice());
 
     server.abort();
     Ok(())

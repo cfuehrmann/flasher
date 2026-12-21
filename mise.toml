@@ -12,7 +12,9 @@
 #
 # Non-mise system prerequisites: Git, a C compiler/linker (for native deps
 # like the bundled SQLite), Chromium at /usr/bin/chromium for browser tests,
-# plus python3 and pnpm for the on-demand `lighthouse` task. Node/pnpm are
+# brotli at /usr/bin/brotli for release precompression
+# (scripts/precompress-dist, quality 11), plus python3 and pnpm for the
+# on-demand `lighthouse` task. Node/pnpm are
 # deliberately not pinned here (this repo stays Node-free; `lighthouse`
 # uses your personal mise/system pnpm).
 
@@ -58,7 +60,11 @@ cargo build --workspace
 [tasks.build-release]
 description = "Release build: leptos bundle + full Rust workspace"
 run = '''
+#!/usr/bin/env bash
+set -euo pipefail
 (cd frontends/leptos && env -u NO_COLOR trunk build --release)
+scripts/precompress-dist
+mise run wasm-size-check-release
 cargo build --release --workspace
 '''
 
@@ -127,6 +133,35 @@ if (( size_kb > budget_kb )); then
 fi
 '''
 
+# Release bundle budget (issue #136): the raw release wasm and its
+# Brotli-q11 sidecar. Only release paths (build-release, lighthouse,
+# build-artifact via its own build) pay for the precompression this
+# needs; `web-gate` keeps the fast debug check above.
+[tasks.wasm-size-check-release]
+description = "Fail if the release wasm (raw or .br) exceeds its size budget"
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+raw_budget_kb=1800
+br_budget_kb=550
+largest=$(ls -S frontends/leptos/dist/*.wasm | head -1)
+raw_kb=$(( ($(stat -c%s "$largest") + 1023) / 1024 ))
+if [[ ! -f "$largest.br" ]]; then
+    echo "wasm-size-check-release: missing Brotli sidecar for $largest (run scripts/precompress-dist)" >&2
+    exit 1
+fi
+br_kb=$(( ($(stat -c%s "$largest.br") + 1023) / 1024 ))
+echo "release wasm: $largest ($raw_kb KiB raw, budget $raw_budget_kb KiB; $br_kb KiB .br, budget $br_budget_kb KiB)"
+if (( raw_kb > raw_budget_kb )); then
+    echo "wasm-size-check-release: raw budget exceeded ($raw_kb > $raw_budget_kb KiB)" >&2
+    exit 1
+fi
+if (( br_kb > br_budget_kb )); then
+    echo "wasm-size-check-release: .br budget exceeded ($br_kb > $br_budget_kb KiB)" >&2
+    exit 1
+fi
+'''
+
 # Full gate: web first (fast failure on frontend breakage), then rust,
 # then the browser e2e suite. `rust-gate` stays Chrome-free.
 # Output is teed to test-output/gate-<timestamp>.log; gate-latest.log symlinks to it.
@@ -188,13 +223,17 @@ cargo fmt --manifest-path frontends/leptos/Cargo.toml
 # Every page (/quiz, /groom, /add, /labels, /account) is audited; the per-page
 # reports land in test-output/lighthouse/<page>.json and a compact score
 # table is printed. latest.json stays the /quiz report (comparable with
-# earlier runs).
+# earlier runs). Lighthouse is pinned (13.9.1) and the task enforces the
+# binding contract: performance >= 88 and accessibility/best-practices/
+# seo = 100 on every page (agentic-browsing is printed, never gated).
 [tasks.lighthouse]
 description = "Lighthouse audit of the release build (on-demand, not in the gate)"
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
 (cd frontends/leptos && env -u NO_COLOR trunk build --release)
+scripts/precompress-dist
+mise run wasm-size-check-release
 cargo build --release -p flasher-server
 mkdir -p test-output/lighthouse
 tmp=$(mktemp -d)
@@ -214,13 +253,14 @@ done
 pages=(quiz groom add labels account)
 for page in "${pages[@]}"; do
     echo "auditing /$page ..."
-    CHROME_PATH="${CHROME_PATH:-/usr/bin/chromium}" pnpm dlx lighthouse "http://localhost:$port/$page" \
+    CHROME_PATH="${CHROME_PATH:-/usr/bin/chromium}" pnpm dlx lighthouse@13.9.1 "http://localhost:$port/$page" \
         --quiet --chrome-flags="--headless --no-sandbox --disable-dev-shm-usage" \
         --output=json --output-path="test-output/lighthouse/$page.json"
 done
 cp test-output/lighthouse/quiz.json test-output/lighthouse/latest.json
 python3 - <<'PY'
 import json
+import sys
 pages = ["quiz", "groom", "add", "labels", "account"]
 reports = {p: json.load(open(f"test-output/lighthouse/{p}.json")) for p in pages}
 cats = list(reports["quiz"]["categories"].keys())
@@ -228,14 +268,39 @@ width = max(len(c) for c in cats) + 2
 print("\n=== Lighthouse scores (per page) ===")
 print("page".ljust(9) + "".join(c.rjust(width) for c in cats))
 for p in pages:
-    scores = [round(reports[p]["categories"][c]["score"] * 100) for c in cats]
-    print(p.ljust(9) + "".join(str(s).rjust(width) for s in scores))
+    row = []
+    for c in cats:
+        score = reports[p]["categories"][c]["score"]
+        row.append("-" if score is None else str(round(score * 100)))
+    print(p.ljust(9) + "".join(s.rjust(width) for s in row))
 print("=== Key metrics (/quiz) ===")
 audits = reports["quiz"]["audits"]
 for key in ["first-contentful-paint", "largest-contentful-paint",
             "total-blocking-time", "cumulative-layout-shift",
             "speed-index", "interactive"]:
     print(f"{key}: {audits[key]['displayValue']}")
+# Binding score contract (issue #136): performance >= 88 and
+# accessibility / best-practices / seo == 100 on every page.
+# agentic-browsing is printed above when present but never gates.
+failures = []
+for p in pages:
+    scores = {}
+    for c, minimum in [("performance", 88), ("accessibility", 100),
+                       ("best-practices", 100), ("seo", 100)]:
+        raw = reports[p]["categories"][c]["score"]
+        if raw is None:
+            failures.append(f"{p}: {c} missing")
+            continue
+        value = round(raw * 100)
+        scores[c] = value
+        if value < minimum:
+            failures.append(f"{p}: {c} {value} < {minimum}")
+if failures:
+    print("\nLIGHTHOUSE CONTRACT FAILED:", file=sys.stderr)
+    for failure in failures:
+        print(f"  - {failure}", file=sys.stderr)
+    sys.exit(1)
+print("lighthouse contract: PASS (performance >= 88, accessibility/best-practices/seo = 100 on all 5 pages)")
 PY
 '''
 

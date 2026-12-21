@@ -312,7 +312,7 @@ async fn login_finish_sets_the_session_and_clears_the_ceremony_cookie() -> TestR
         .await?;
     assert_eq!(
         session,
-        serde_json::json!({"username": "alice"}),
+        serde_json::json!({"username": "alice", "dev_mode": false}),
         "the session created by login must be valid"
     );
 
@@ -702,7 +702,10 @@ async fn a_planted_first_cookie_does_not_shadow_the_session() -> TestResult {
         .await?;
     assert_eq!(resp.status(), 200, "the last cookie must win");
     let session: serde_json::Value = resp.json().await?;
-    assert_eq!(session, serde_json::json!({"username": "alice"}));
+    assert_eq!(
+        session,
+        serde_json::json!({"username": "alice", "dev_mode": false})
+    );
     // Sanity: a planted value in the winning (last) position is rejected.
     let resp = client
         .get(format!("{base}/api/auth/session"))

@@ -92,6 +92,12 @@ exclude_re = [
     'replace labels -> Result<Vec<LabelResponse>, String> with ',
     'replace != with == in labels',
     'replace next_card -> Result<NextCardResponse, String> with ',
+    # Browser-only session probe: the csr `session` wrapper is a gloo-net
+    # GET with no host-target fetch, and the non-csr stub is never called.
+    # The single-round-trip probe (username + dev_mode) is pinned by the
+    # auth and routing e2e tests in Chromium.
+    'api\.rs:\d+:\d+: .* in session$',
+    'replace session -> ',
     # initial_labels only reads localStorage (cfg csr); under ssr only the
     # default path is observable. Restore is pinned by the e2e tests.
     'replace initial_labels -> ',

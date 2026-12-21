@@ -60,6 +60,7 @@ fi
 echo "building flasher (rev $rev)"
 cargo build --locked --release -p flasher-server -p flasher-migrate
 (cd frontends/leptos && env -u NO_COLOR trunk build --release --locked)
+"$root/scripts/precompress-dist"
 
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
