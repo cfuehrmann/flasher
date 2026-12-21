@@ -7,9 +7,15 @@ and missing test surfaces — not merely line coverage.
 ## Commands
 
 - `mise run mutants <crate> [FILE]`: one root-workspace crate, optionally one
-  source file.
+  source file or glob. Both `src/...` and `crates/<crate>/src/...` work
+  (`scripts/resolve-mutants-file` normalizes to workspace-root-relative).
 - `mise run mutants-web [FILE]`: detached Leptos workspace, host-target ssr
-  build only. Browser behavior still belongs in `crates/flasher-e2e`.
+  build only. Both `src/...` and `frontends/leptos/src/...` work
+  (normalized to package-relative). Browser behavior still belongs in
+  `crates/flasher-e2e`.
+- Unmatched paths fail closed: the resolver validates against
+  `cargo mutants --list-files` and exits non-zero on typos, cross-crate
+  paths, or zero-match globs instead of a silent zero-mutant pass.
 - `mise run mutants-all`: full root-workspace sweep (slow, memory-capped).
 - `mise run mutants-check`: verify every `exclude_re` still matches a listed
   mutant in both registries; also runs in `rust-gate`.

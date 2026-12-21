@@ -259,7 +259,7 @@ cargo nextest run --run-ignored ignored-only -p flasher-e2e --test-threads "$(sc
 description = "Targeted mutation testing for one crate (optionally one file)"
 usage = '''
 arg "<crate>" help="Root-workspace crate to mutate"
-arg "[file]" help="Optional single source file within the crate"
+arg "[file]" help="Optional source file/glob within the crate; crate-relative (src/...) and repo-root-relative (crates/<crate>/src/...) both work"
 '''
 run = '''
 #!/usr/bin/env bash
@@ -267,7 +267,7 @@ set -euo pipefail
 scripts/mutants-guard
 args=(-p "${usage_crate?}" --cap-lints=true --in-place)
 if [[ -n "${usage_file:-}" ]]; then
-    args+=(--file "${usage_file}")
+    args+=(--file "$(scripts/resolve-mutants-file --crate "${usage_crate}" "${usage_file}")")
 fi
 cargo mutants "${args[@]}"
 '''
@@ -290,7 +290,7 @@ systemd-run --user --scope -p MemoryMax=20G -p MemorySwapMax=0 -p OOMPolicy=cont
 [tasks.mutants-web]
 description = "Mutation testing for the detached leptos workspace"
 usage = '''
-arg "[file]" help="Optional single source file within frontends/leptos"
+arg "[file]" help="Optional source file/glob within frontends/leptos; package-relative (src/...) and repo-root-relative (frontends/leptos/src/...) both work"
 '''
 run = '''
 #!/usr/bin/env bash
@@ -299,7 +299,7 @@ scripts/mutants-guard
 args=(--manifest-path frontends/leptos/Cargo.toml --no-default-features --features ssr \
     --cap-lints=true --in-place)
 if [[ -n "${usage_file:-}" ]]; then
-    args+=(--file "${usage_file}")
+    args+=(--file "$(scripts/resolve-mutants-file --web "${usage_file}")")
 fi
 cargo mutants "${args[@]}"
 '''

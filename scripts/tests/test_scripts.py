@@ -3,8 +3,9 @@
 
 Covers scripts/reap-targets (dry-run, lock fail-closed, symlink refusal,
 legacy + generation-aware cache audit, gate-latest protection),
-scripts/e2e-threads (clamping + FLASHER_E2E_THREADS override), and
-scripts/mutants-check (live / dead / invalid patterns).
+scripts/e2e-threads (clamping + FLASHER_E2E_THREADS override),
+scripts/mutants-check (live / dead / invalid patterns), and
+scripts/resolve-mutants-file (path normalization + fail-closed validation).
 """
 
 import fcntl
@@ -34,6 +35,7 @@ def load_module(name, filename):
 
 reap = load_module("reap_targets", "reap-targets")
 mutants_check = load_module("mutants_check", "mutants-check")
+resolver = load_module("resolve_mutants_file", "resolve-mutants-file")
 
 
 def set_mtime_tree(root: Path, when: float) -> None:
@@ -504,6 +506,226 @@ class MutantsCheckTests(unittest.TestCase):
             self.LINES,
         )
         self.assertFalse(ok)
+
+
+REPO_ROOT = SCRIPTS.parent
+
+
+class ResolveNormalizeRootTests(unittest.TestCase):
+    def norm(self, pattern, crate="flasher-core"):
+        return resolver.normalize_root(crate, pattern, REPO_ROOT)
+
+    def test_crate_relative_src(self):
+        self.assertEqual(self.norm("src/lib.rs"), "crates/flasher-core/src/lib.rs")
+
+    def test_workspace_relative(self):
+        pattern = "crates/flasher-core/src/lib.rs"
+        self.assertEqual(self.norm(pattern), pattern)
+
+    def test_crate_name_prefixed(self):
+        self.assertEqual(
+            self.norm("flasher-core/src/lib.rs"), "crates/flasher-core/src/lib.rs")
+
+    def test_leading_dot_slash_and_dot_segments(self):
+        self.assertEqual(
+            self.norm("./src/lib.rs"), "crates/flasher-core/src/lib.rs")
+        self.assertEqual(
+            self.norm("src/./lib.rs"), "crates/flasher-core/src/lib.rs")
+
+    def test_absolute_under_repo_root(self):
+        absolute = str(REPO_ROOT / "crates/flasher-core/src/lib.rs")
+        self.assertEqual(self.norm(absolute), "crates/flasher-core/src/lib.rs")
+
+    def test_globs_preserved(self):
+        self.assertEqual(
+            self.norm("src/m*.rs"), "crates/flasher-core/src/m*.rs")
+        self.assertEqual(
+            self.norm("crates/flasher-core/src/*.rs"),
+            "crates/flasher-core/src/*.rs")
+        self.assertEqual(
+            self.norm("src/[a-z]?.rs"), "crates/flasher-core/src/[a-z]?.rs")
+
+    def test_cross_crate_workspace_form_rejected(self):
+        with self.assertRaises(resolver.ResolveError):
+            self.norm("crates/flasher-core/src/lib.rs", crate="flasher-store")
+
+    def test_cross_crate_name_form_rejected(self):
+        with self.assertRaises(resolver.ResolveError):
+            self.norm("flasher-core/src/lib.rs", crate="flasher-store")
+
+    def test_web_path_rejected_in_root_mode(self):
+        with self.assertRaises(resolver.ResolveError):
+            self.norm("frontends/leptos/src/markdown.rs")
+
+    def test_traversal_rejected(self):
+        for pattern in ("../outside.rs", "src/../../outside.rs",
+                        "crates/flasher-core/../flasher-store/src/lib.rs"):
+            with self.assertRaises(resolver.ResolveError, msg=pattern):
+                self.norm(pattern)
+
+    def test_absolute_outside_repo_rejected(self):
+        with self.assertRaises(resolver.ResolveError):
+            self.norm("/etc/passwd")
+
+    def test_unknown_crate_rejected(self):
+        with self.assertRaises(resolver.ResolveError):
+            self.norm("src/lib.rs", crate="nope-crate")
+
+    def test_empty_pattern_rejected(self):
+        with self.assertRaises(resolver.ResolveError):
+            self.norm("")
+
+
+class ResolveNormalizeWebTests(unittest.TestCase):
+    def norm(self, pattern):
+        return resolver.normalize_web(pattern, REPO_ROOT)
+
+    def test_package_relative_src(self):
+        self.assertEqual(self.norm("src/markdown.rs"), "src/markdown.rs")
+
+    def test_repo_root_relative(self):
+        self.assertEqual(
+            self.norm("frontends/leptos/src/markdown.rs"), "src/markdown.rs")
+
+    def test_leading_dot_slash(self):
+        self.assertEqual(self.norm("./src/markdown.rs"), "src/markdown.rs")
+        self.assertEqual(
+            self.norm("./frontends/leptos/src/markdown.rs"), "src/markdown.rs")
+
+    def test_absolute_under_repo_root(self):
+        absolute = str(REPO_ROOT / "frontends/leptos/src/markdown.rs")
+        self.assertEqual(self.norm(absolute), "src/markdown.rs")
+
+    def test_globs_preserved(self):
+        self.assertEqual(self.norm("src/m*.rs"), "src/m*.rs")
+        self.assertEqual(
+            self.norm("frontends/leptos/src/*.rs"), "src/*.rs")
+
+    def test_root_crate_path_rejected(self):
+        with self.assertRaises(resolver.ResolveError):
+            self.norm("crates/flasher-core/src/lib.rs")
+
+    def test_other_frontend_path_rejected(self):
+        with self.assertRaises(resolver.ResolveError):
+            self.norm("frontends/other/src/lib.rs")
+
+    def test_traversal_rejected(self):
+        for pattern in ("../outside.rs", "src/../../outside.rs",
+                        "frontends/leptos/../../crates/flasher-core/src/lib.rs"):
+            with self.assertRaises(resolver.ResolveError, msg=pattern):
+                self.norm(pattern)
+
+    def test_absolute_outside_repo_rejected(self):
+        with self.assertRaises(resolver.ResolveError):
+            self.norm("/etc/passwd")
+
+
+class ResolveGlobMatchesTests(unittest.TestCase):
+    def test_star_within_segment(self):
+        self.assertTrue(resolver.glob_matches(
+            "crates/flasher-core/src/*.rs", "crates/flasher-core/src/lib.rs"))
+        self.assertTrue(resolver.glob_matches("src/m*.rs", "src/markdown.rs"))
+
+    def test_star_does_not_cross_slash(self):
+        self.assertFalse(resolver.glob_matches(
+            "src/*.rs", "src/nested/deep.rs"))
+
+    def test_double_star_crosses_segments(self):
+        self.assertTrue(resolver.glob_matches(
+            "src/**/*.rs", "src/nested/deep.rs"))
+        self.assertTrue(resolver.glob_matches(
+            "src/**/*.rs", "src/lib.rs"))
+
+    def test_question_and_class(self):
+        self.assertTrue(resolver.glob_matches("src/lib.r?", "src/lib.rs"))
+        self.assertTrue(resolver.glob_matches("src/[a-z]ib.rs", "src/lib.rs"))
+        self.assertFalse(resolver.glob_matches("src/[a-z]ib.rs", "src/Lib.rs"))
+
+
+class ResolveValidationTests(unittest.TestCase):
+    """Fail-closed matching against --list-files, with cargo stubbed out."""
+
+    def test_matching_file_resolves(self):
+        original = resolver.list_files
+        resolver.list_files = lambda crate, root=REPO_ROOT: [
+            "crates/flasher-core/src/lib.rs"]
+        self.addCleanup(setattr, resolver, "list_files", original)
+        self.assertEqual(
+            resolver.resolve("flasher-core", "src/lib.rs", REPO_ROOT),
+            "crates/flasher-core/src/lib.rs")
+
+    def test_zero_match_fails_closed(self):
+        original = resolver.list_files
+        resolver.list_files = lambda crate, root=REPO_ROOT: [
+            "crates/flasher-core/src/lib.rs"]
+        self.addCleanup(setattr, resolver, "list_files", original)
+        with self.assertRaises(resolver.ResolveError):
+            resolver.resolve("flasher-core", "src/nope.rs", REPO_ROOT)
+        with self.assertRaises(resolver.ResolveError):
+            resolver.resolve("flasher-core", "src/z*.rs", REPO_ROOT)
+
+
+class ResolveCliTests(unittest.TestCase):
+    """Drive the real resolver CLI (real cargo-mutants --list-files)."""
+
+    def run_resolver(self, *args):
+        return subprocess.run(
+            [str(SCRIPTS / "resolve-mutants-file"), *args],
+            cwd=REPO_ROOT, capture_output=True, text=True,
+        )
+
+    def test_root_forms_resolve_identically(self):
+        crate_relative = self.run_resolver(
+            "--crate", "flasher-core", "src/lib.rs")
+        workspace_relative = self.run_resolver(
+            "--crate", "flasher-core", "crates/flasher-core/src/lib.rs")
+        for result in (crate_relative, workspace_relative):
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stderr, "")
+            self.assertEqual(
+                result.stdout.strip(), "crates/flasher-core/src/lib.rs")
+        self.assertEqual(crate_relative.stdout, workspace_relative.stdout)
+
+    def test_web_forms_resolve_identically(self):
+        package_relative = self.run_resolver("--web", "src/markdown.rs")
+        repo_relative = self.run_resolver(
+            "--web", "frontends/leptos/src/markdown.rs")
+        for result in (package_relative, repo_relative):
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stderr, "")
+            self.assertEqual(result.stdout.strip(), "src/markdown.rs")
+        self.assertEqual(package_relative.stdout, repo_relative.stdout)
+
+    def test_glob_resolves_when_matching(self):
+        result = self.run_resolver("--crate", "flasher-core", "src/*.rs")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip(), "crates/flasher-core/src/*.rs")
+        web = self.run_resolver("--web", "src/m*.rs")
+        self.assertEqual(web.returncode, 0, web.stdout + web.stderr)
+        self.assertEqual(web.stdout.strip(), "src/m*.rs")
+
+    def test_nonexistent_fails_closed(self):
+        for args in (("--crate", "flasher-core", "src/nope.rs"),
+                     ("--web", "src/nope.rs"),
+                     ("--web", "frontends/leptos/src/nope.rs")):
+            result = self.run_resolver(*args)
+            self.assertNotEqual(result.returncode, 0, str(args))
+            self.assertEqual(result.stdout, "")
+            self.assertIn("matches no source file", result.stderr)
+
+    def test_unmatched_glob_fails_closed(self):
+        result = self.run_resolver("--crate", "flasher-core", "src/z*.rs")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_cross_crate_and_traversal_fail(self):
+        for args in (("--crate", "flasher-store", "crates/flasher-core/src/lib.rs"),
+                     ("--crate", "flasher-core", "../outside.rs"),
+                     ("--web", "../outside.rs"),
+                     ("--web", "crates/flasher-core/src/lib.rs")):
+            result = self.run_resolver(*args)
+            self.assertNotEqual(result.returncode, 0, str(args))
+            self.assertEqual(result.stdout, "")
 
 
 if __name__ == "__main__":

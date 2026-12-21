@@ -92,6 +92,7 @@ dev-only, never <code>.cargo/config.toml</code>, so deploy/update stays safe wit
 <li class="done"><b>Console hygiene (#153):</b> <code>mise run console-check</code> runs
 <code>console_hygiene_*</code> browser tests (fresh Trunk build, CDP barrier, zero console
 errors/warnings/exceptions) plus deterministic state waits.</li>
+<li><b>Mutants --file path normalization (this PR):</b> <code>scripts/resolve-mutants-file</code> makes crate-relative and repo-root-relative paths/globs work for both <code>mutants</code> and <code>mutants-web</code>; unmatched paths fail closed via <code>--list-files</code> validation.</li>
 <li class="done"><b>Docs slimming + triggered playbooks (this PR, #148 Phase 2):</b> routine
 <code>AGENTS.md</code> + this plan slimmed (history preserved in <code>plan-archive.html</code>);
 detail moved to <a href="workflows/delivery.md"><code>workflows/delivery.md</code></a> and
