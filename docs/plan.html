@@ -129,6 +129,7 @@ ELF arch/ABI, glibc vs <code>hetzner-wg</code> before shipping.</li>
 <li><b>#159: WAL-consistent backup + SIGTERM shutdown.</b> Pre-migration <code>VACUUM INTO</code> backup and graceful server shutdown.</li>
 <li><b>#160: idle target pruning + lean test debuginfo.</b> <code>reap-targets</code> idle cap and <code>[profile.test] debug = "line-tables-only"</code>.</li>
 <li><b>#164: <code>build-artifact.sh --out</code> removal.</b> Dropped the unused artifact output override from the deploy script.</li>
+<li><b>#163: thin HTTP 422 smoke test for <code>PUT /api/cards/{id}</code> invalid labels.</b></li>
 <li><b>Slim pre-commit hook.</b> <code>scripts/pre-commit</code> now runs only fast <code>fmt</code> + <code>mutants-check</code> (~1 s, docs-only skips); fail-fast <code>fmt --check</code> leads <code>web-gate</code>/<code>rust-gate</code> and <code>mise run gate</code> runs explicitly, so commits never double-gate.</li>
 <li><b>Legacy cleanup (Council Slice 6):</b> removed dead <code>PATCH /api/cards/{id}</code>, stale
 <code>disabled</code>/status-filter comments, and proven zero-reference CSS selectors.</li>
