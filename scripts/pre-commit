@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pre-commit hook: this IS the CI. Fast paths by staged-file type.
+# Pre-commit hook: this IS the CI. Docs-only commits skip the gate.
 set -euo pipefail
 
 # Git exports these for hooks; leaving them set breaks cargo/git subshells
@@ -51,19 +51,10 @@ if ((${#fmt_modified_partial[@]})); then
     printf '  %s\n' "${fmt_modified_partial[@]}" >&2
 fi
 
-# Rust-only changes skip the browser e2e/web side. Frontend and mise config/lock
-# changes run the full gate (mise also pins Trunk and defines web-gate/e2e).
-# Browser-test (crates/flasher-e2e) and hook/script (scripts) changes also run the
-# full gate: the e2e tests are `#[ignore = "browser"]` so rust-gate never executes
-# them, and hook changes otherwise get no gate at all.
-if grep -qE '^frontends/|^crates/flasher-e2e/|^scripts/|^mise\.(toml|lock)$' <<<"$staged"; then
-    if ! mise run gate; then
-        echo "pre-commit: gate FAILED — full log: test-output/gate-latest.log" >&2
-        exit 1
-    fi
-elif grep -qE '\.rs$|(^|/)Cargo\.(toml|lock)$|^deny\.toml$' <<<"$staged"; then
-    if ! mise run rust-gate; then
-        echo "pre-commit: rust-gate FAILED" >&2
-        exit 1
-    fi
+# Every non-docs commit runs the full gate. The frontend is a detached cargo
+# workspace, so a breaking change in crates/flasher-{types,core,...} can pass
+# rust-gate while breaking web-gate; rust-gate also skips the browser e2e suite.
+if ! mise run gate; then
+    echo "pre-commit: gate FAILED — full log: test-output/gate-latest.log" >&2
+    exit 1
 fi

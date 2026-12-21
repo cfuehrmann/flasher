@@ -78,10 +78,11 @@ if [[ -d frontends/leptos ]]; then
 else
     echo "frontends/leptos not present yet, skipping machete there"
 fi
-# (2) Dependency policy in both workspaces.
-cargo deny check
+# (2) Dependency policy in both workspaces. --hide-inclusion-graph keeps the
+# duplicate-version warning headers while dropping the huge reverse trees.
+cargo deny check --hide-inclusion-graph
 if [[ -d frontends/leptos ]]; then
-    (cd frontends/leptos && cargo deny check)
+    (cd frontends/leptos && cargo deny check --hide-inclusion-graph)
 else
     echo "frontends/leptos not present yet, skipping deny check there"
 fi
@@ -129,6 +130,8 @@ fi
 # Full gate: web first (fast failure on frontend breakage), then rust,
 # then the browser e2e suite. `rust-gate` stays Chrome-free.
 # Output is teed to test-output/gate-<timestamp>.log; gate-latest.log symlinks to it.
+# The verdict line (HEAD SHA, duration, pass/fail) is emitted INSIDE the teed
+# pipeline so retained logs are self-describing.
 [tasks.gate]
 description = "Full quality gate: web-gate + rust-gate + browser e2e"
 run = '''
@@ -136,15 +139,22 @@ run = '''
 set -uo pipefail
 mkdir -p test-output
 log="test-output/gate-$(date +%Y%m%d-%H%M%S).log"
-status=0
-{ mise run web-gate && mise run rust-gate && mise run e2e; } 2>&1 | tee "$log" || status=$?
+start=$(date +%s)
+head_sha=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+{
+    { mise run web-gate && mise run rust-gate && mise run e2e; } 2>&1
+    status=$?
+    elapsed=$(( $(date +%s) - start ))
+    if [[ $status -eq 0 ]]; then
+        echo "GATE: PASS (HEAD $head_sha; duration ${elapsed}s; web-gate + rust-gate + e2e; log: $log)"
+    else
+        echo "GATE: FAIL (exit $status; HEAD $head_sha; duration ${elapsed}s; web-gate + rust-gate + e2e; log: $log)"
+    fi
+    exit "$status"
+} 2>&1 | tee "$log"
+status=${PIPESTATUS[0]}
 ln -sf "$(basename "$log")" test-output/gate-latest.log
-if [[ $status -eq 0 ]]; then
-    echo "GATE: PASS (web-gate + rust-gate + e2e; log: $log)"
-else
-    echo "GATE: FAIL (web-gate + rust-gate + e2e; log: $log)"
-    exit 1
-fi
+exit "$status"
 '''
 
 [tasks.fmt]
