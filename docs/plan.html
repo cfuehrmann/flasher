@@ -84,9 +84,9 @@ record minor deferrals, allow one focused re-check, and stop after at most two f
 done; visible breakage is a failed check. After every UI/feature change run <code>mise run lighthouse</code> for every page:
 performance ≥88, accessibility/best-practices/SEO 100. Optimize within reason; investigate regressions with evidence.</p>
 
-<h2 id="phase7">6. Phase 7 — Cutover, cleanup, efficiency <span class="badge b-doing">in progress</span></h2>
+<h2 id="phase7">6. Phase 7 — Cutover, cleanup, efficiency <span class="badge b-done">done</span></h2>
 <div class="card">
-<h3>Issue #148 — efficiency audit, Phase 2 <span class="badge b-doing">active experiments</span></h3>
+<h3>Issue #148 — efficiency audit, Phase 2 <span class="badge b-done">done</span></h3>
 <ul class="checks">
 <li class="done"><b>Phase 1 complete (#151):</b> fail-fast gate, prebuilt-server e2e,
 <code>doctor</code>/<code>reap-targets</code>/<code>mutants-check</code> (lock-guarded reclamation).</li>
@@ -110,6 +110,7 @@ detail moved to <a href="workflows/delivery.md"><code>workflows/delivery.md</cod
 A <code>scripts/outline</code> helper was A/B-tested and rejected (no-win on 1k–2k-line files);
 the slimmed set passed a 3-model blind canary 100/100 (10/10 invariants in blind A/B).</li>
 </ul>
+<p><b>Closeout:</b> optional final worktree field test waived by owner; disabling GitHub merge/rebase commits approved and recorded under §7 pending owner Settings toggle (dev PAT lacks repo administration scope); closes #148.</p>
 </div>
 <div class="card">
 <h3>Recent landed baseline <span class="badge b-done">done</span></h3>
@@ -143,6 +144,7 @@ migration baseline 0005 + 0006, old-stack deletion, and full mutation baseline. 
 <li>Open for owner decision: SQLite <code>PRAGMA synchronous</code> (#145).</li>
 <li>Make screenshot capture wait for asynchronous KaTeX rendering (review round 12).</li>
 <li>Issue #143: CI-built artifacts remain future work; development-machine artifact deployment is current practice.</li>
+<li>Disable merge and rebase commits in GitHub repository settings so squash-only merges are platform-enforced (approved in #148 closeout; requires owner UI/admin toggle because the dev PAT lacks repo administration scope).</li>
 </ul>
 
 <footer>Living plan · History: <a href="plan-archive.html">plan-archive.html</a> ·
