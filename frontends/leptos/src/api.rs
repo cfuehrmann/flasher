@@ -341,7 +341,7 @@ pub async fn save_card_edit(
         .map_err(|err| err.to_string())
 }
 
-/// `PATCH /api/cards/{id}` (ssr stub, never called).
+/// `PUT /api/cards/{id}` (ssr stub, never called).
 #[cfg(not(feature = "csr"))]
 #[allow(clippy::unused_async)]
 pub async fn save_card_edit(

@@ -1,10 +1,10 @@
-//! Thin smoke tests of the groom API surface (find, patch, delete,
+//! Thin smoke tests of the groom API surface (find, labels, delete,
 //! history-reset). Behavior is covered end-to-end in `flasher-e2e`, not
 //! here.
 
 use flasher_server::{AppState, serve};
 use flasher_store::Store;
-use flasher_types::{CardResponse, CardState, CardUpdateRequest, FindCardsResponse};
+use flasher_types::{CardResponse, CardState, FindCardsResponse};
 use tokio::net::TcpListener;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -180,90 +180,6 @@ async fn find_requires_positive_take_and_clamps_to_max() -> TestResult {
 }
 
 #[tokio::test]
-async fn patch_replaces_labels_and_rejects_empty_or_unknown() -> TestResult {
-    let TestServer { base, server, .. } = start_test_server().await?;
-    let client = reqwest::Client::new();
-    let id = create_card(&base, "Q?", "A.").await?;
-
-    let resp = client
-        .patch(format!("{base}/api/cards/no-such-id"))
-        .json(&CardUpdateRequest {
-            prompt: None,
-            solution: None,
-            labels: Some(vec!["A".to_owned()]),
-        })
-        .send()
-        .await?;
-    assert_eq!(resp.status(), 404);
-
-    let resp = client
-        .patch(format!("{base}/api/cards/{id}"))
-        .json(&serde_json::json!({}))
-        .send()
-        .await?;
-    assert_eq!(resp.status(), 422);
-
-    // Unknown label names and an empty set are both 422 (no backdoor
-    // creation, no invisible cards).
-    let resp = client
-        .patch(format!("{base}/api/cards/{id}"))
-        .json(&CardUpdateRequest {
-            prompt: None,
-            solution: None,
-            labels: Some(vec!["Nope".to_owned()]),
-        })
-        .send()
-        .await?;
-    assert_eq!(resp.status(), 422);
-    let resp = client
-        .patch(format!("{base}/api/cards/{id}"))
-        .json(&CardUpdateRequest {
-            prompt: None,
-            solution: None,
-            labels: Some(vec![]),
-        })
-        .send()
-        .await?;
-    assert_eq!(resp.status(), 422);
-
-    // A 422 must not leave a half-applied patch (adversarial review
-    // 2026-08-01): labels validate before any write, so the content
-    // update in the same body is NOT applied either.
-    let resp = client
-        .patch(format!("{base}/api/cards/{id}"))
-        .json(&CardUpdateRequest {
-            prompt: Some("HALF-PATCHED".to_owned()),
-            solution: None,
-            labels: Some(vec!["Nope".to_owned()]),
-        })
-        .send()
-        .await?;
-    assert_eq!(resp.status(), 422);
-    let unchanged: CardResponse = reqwest::get(format!("{base}/api/cards/{id}"))
-        .await?
-        .json()
-        .await?;
-    assert_eq!(unchanged.prompt, "Q?");
-
-    let updated: CardResponse = client
-        .patch(format!("{base}/api/cards/{id}"))
-        .json(&CardUpdateRequest {
-            prompt: None,
-            solution: None,
-            labels: Some(vec!["A".to_owned()]),
-        })
-        .send()
-        .await?
-        .json()
-        .await?;
-    assert_eq!(updated.labels, ["A".to_owned()]);
-    assert_eq!(updated.prompt, "Q?");
-
-    server.abort();
-    Ok(())
-}
-
-#[tokio::test]
 async fn delete_and_history_reset_smoke() -> TestResult {
     let TestServer { base, server, .. } = start_test_server().await?;
     let client = reqwest::Client::new();
@@ -323,48 +239,6 @@ async fn get_card_by_id_smoke() -> TestResult {
     assert_eq!(resp.status(), 404);
     let resp = reqwest::get(format!("{base}/api/cards/next")).await?;
     assert_eq!(resp.status(), 200);
-
-    server.abort();
-    Ok(())
-}
-
-/// The legacy PATCH route remains a thin maintenance surface; content
-/// updates no longer have draft side effects because drafts are saved
-/// explicitly through the editor endpoint.
-#[tokio::test]
-async fn patch_updates_content_without_draft_side_effects() -> TestResult {
-    let TestServer { base, server, .. } = start_test_server().await?;
-    let client = reqwest::Client::new();
-    let id = create_card(&base, "Q?", "A.").await?;
-
-    let resp = client
-        .patch(format!("{base}/api/cards/{id}"))
-        .json(&CardUpdateRequest {
-            prompt: None,
-            solution: None,
-            labels: Some(vec!["A".to_owned()]),
-        })
-        .send()
-        .await?;
-    assert_eq!(resp.status(), 200);
-
-    let resp = client
-        .patch(format!("{base}/api/cards/{id}"))
-        .json(&CardUpdateRequest {
-            prompt: Some("Q2?".to_owned()),
-            solution: None,
-            labels: None,
-        })
-        .send()
-        .await?;
-    assert_eq!(resp.status(), 200);
-    // The content update itself must have landed (a guard mutation
-    // skipping it would otherwise pass unnoticed above).
-    let updated: CardResponse = reqwest::get(format!("{base}/api/cards/{id}"))
-        .await?
-        .json()
-        .await?;
-    assert_eq!(updated.prompt, "Q2?");
 
     server.abort();
     Ok(())

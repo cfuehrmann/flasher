@@ -12,7 +12,7 @@
 <div class="layout">
 <nav>
   <h1>Flasher</h1>
-  <div class="sub">Lean living plan · Phase 7<br>Updated 2026-12-20</div>
+  <div class="sub">Lean living plan · Phase 7<br>Updated 2026-12-21</div>
   <a href="#status">1. Current status</a>
   <a href="#architecture">2. Active architecture</a>
   <a href="#testing">3. Testing</a>
@@ -53,8 +53,9 @@ journey. Update this page briefly as active work changes; preserve completed det
 <li><b>Browser is the public UI surface.</b> Real headless Chromium journeys in
 <code>crates/flasher-e2e/tests/</code>, marked <code>#[ignore = "browser"]</code>; fresh db/profile per test,
 parallel-safe state waits, db seeding through <code>flasher_store</code>. Passkeys use CDP virtual authenticators.</li>
-<li><b>No API behavior suite.</b> The internal API is covered through browser journeys; health-level smoke only.
-The sole exception is <code>crates/flasher-server/tests/auth_negative.rs</code> for auth security rejections.</li>
+<li><b>No API behavior suite.</b> The internal API is covered through browser journeys; narrow server
+contract/smoke checks only (see <code>AGENTS.md</code>). The sole API-security exception is
+<code>crates/flasher-server/tests/auth_negative.rs</code> for auth security rejections.</li>
 <li><b>Fast supporting layers.</b> Public pure-core tests, real-SQLite store/importer tests with insta goldens,
 and detached-workspace host ssr tests for markup/routes. Do not turn private UI helpers into the primary test surface.</li>
 <li><b>Mutation is required.</b> Target touched root crates with <code>mise run mutants</code>, frontend with
@@ -92,15 +93,15 @@ dev-only, never <code>.cargo/config.toml</code>, so deploy/update stays safe wit
 <li class="done"><b>Console hygiene (#153):</b> <code>mise run console-check</code> runs
 <code>console_hygiene_*</code> browser tests (fresh Trunk build, CDP barrier, zero console
 errors/warnings/exceptions) plus deterministic state waits.</li>
-<li><b>Mutants --file path normalization (this PR):</b> <code>scripts/resolve-mutants-file</code> makes crate-relative and repo-root-relative paths/globs work for both <code>mutants</code> and <code>mutants-web</code>; unmatched paths fail closed via <code>--list-files</code> validation.</li>
-<li class="done"><b>Council Slice 4 / #136 (this PR):</b> Brotli-q11 precompressed release assets
+<li class="done"><b>Mutants --file path normalization (#155):</b> <code>scripts/resolve-mutants-file</code> makes crate-relative and repo-root-relative paths/globs work for both <code>mutants</code> and <code>mutants-web</code>; unmatched paths fail closed via <code>--list-files</code> validation.</li>
+<li class="done"><b>Council Slice 4 / #136 (#161):</b> Brotli-q11 precompressed release assets
 (<code>scripts/precompress-dist</code>, <code>ServeDir/ServeFile::precompressed_br()</code>),
 <code>app.css</code> inlined via Trunk (no render-blocking request), single-round-trip session probe
 (<code>SessionResponse.dev_mode</code>; <code>/api/health</code> decoupled from the restore gate),
 Lighthouse pinned at 13.9.1 with the binding score contract enforced (performance ≥88,
 accessibility/best-practices/seo 100 on all 5 pages) plus a release wasm size budget
 (raw ≤1800 KiB, <code>.br</code> ≤550 KiB).</li>
-<li class="done"><b>Docs slimming + triggered playbooks (this PR, #148 Phase 2):</b> routine
+<li class="done"><b>Docs slimming + triggered playbooks (#154, #148 Phase 2):</b> routine
 <code>AGENTS.md</code> + this plan slimmed (history preserved in <code>plan-archive.html</code>);
 detail moved to <a href="workflows/delivery.md"><code>workflows/delivery.md</code></a> and
 <a href="workflows/mutation-triage.md"><code>workflows/mutation-triage.md</code></a>.
@@ -120,6 +121,13 @@ ELF arch/ABI, glibc vs <code>hetzner-wg</code> before shipping.</li>
 <code>mise.toml [env]</code>; never in <code>.cargo/config.toml</code>.</li>
 <li><b>#153 (2026-12-20): console hygiene + deterministic waits.</b> <code>console-check</code> task and
 <code>console_hygiene_*</code> browser tests asserting a clean console on every primary screen.</li>
+<li><b>#156: root cargo update.</b> Dependency refresh inside the pinned toolchain.</li>
+<li><b>#157 (closes #147): deploy rollback trap + aligned DEPLOY.md.</b> Transactional <code>update.sh</code> rollback and runbook parity.</li>
+<li><b>#158: gate log, hook contract, CSR dep gating.</b> Teed gate log, enforced pre-commit contract, CSR-only frontend deps.</li>
+<li><b>#159: WAL-consistent backup + SIGTERM shutdown.</b> Pre-migration <code>VACUUM INTO</code> backup and graceful server shutdown.</li>
+<li><b>#160: idle target pruning + lean test debuginfo.</b> <code>reap-targets</code> idle cap and <code>[profile.test] debug = "line-tables-only"</code>.</li>
+<li><b>Legacy cleanup (Council Slice 6):</b> removed dead <code>PATCH /api/cards/{id}</code>, stale
+<code>disabled</code>/status-filter comments, and proven zero-reference CSS selectors.</li>
 <li><b>Cutover already landed:</b> single-user registration closure, labels and target-scoped drafts, responsive navigation,
 migration baseline 0005 + 0006, old-stack deletion, and full mutation baseline. Earlier entries are archived.</li>
 </ul>
@@ -127,7 +135,7 @@ migration baseline 0005 + 0006, old-stack deletion, and full mutation baseline. 
 
 <h2 id="deferrals">7. Explicit deferrals</h2>
 <ul>
-<li>Replace the pre-migration plain-file copy with a WAL-consistent SQLite backup (review round 12).</li>
+<li>Open for owner decision: SQLite <code>PRAGMA synchronous</code> (#145) and pre-commit double-gate deduplication.</li>
 <li>Make screenshot capture wait for asynchronous KaTeX rendering (review round 12).</li>
 <li>Issue #143: CI-built artifacts remain future work; development-machine artifact deployment is current practice.</li>
 </ul>

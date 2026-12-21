@@ -14,7 +14,6 @@
 //! | `POST /api/cards`                | 201 `CardResponse`     | 422, 500    |
 //! | `GET /api/cards/{id}`            | 200 `CardResponse`     | 404, 500    |
 //! | `PUT /api/cards/{id}`            | 200 `CardResponse`     | 404, 409, 422, 500 |
-//! | `PATCH /api/cards/{id}`          | 200 `CardResponse`     | 404, 422, 500 |
 //! | `DELETE /api/cards/{id}`         | 204                    | 404, 500    |
 //! | `DELETE /api/history/{id}`       | 200 `CardResponse`     | 404, 500    |
 //! | `POST /api/cards/{id}/set-ok`    | 200 `CardResponse`     | 404, 409, 500 |
@@ -35,7 +34,7 @@
 //! `DELETE /api/history/{id}` ports `HistoryHandler.Delete`: it resets the
 //! card to state `new` with `change_time = now` and
 //! `next_time = now + NewCardWaitingTime`, as if the card had just been
-//! created (except it keeps its `disabled` flag).
+//! created (its labels are untouched).
 //!
 //! # Auth API (passkeys; full JSON contract in the `flasher-auth` crate docs)
 //!
@@ -85,8 +84,9 @@
 //!
 //! All payloads are `snake_case` JSON; timestamps are unix epoch millis.
 //! `POST /api/cards` ports `CardsHandler.Create`: the card is created in
-//! state `new`, `disabled = true`, `change_time = now` and
-//! `next_time = now + NewCardWaitingTime` (30 min). The set-ok/set-failed
+//! state `new` with `change_time = now`, `next_time = now +
+//! NewCardWaitingTime` (30 min), and its required non-empty label set.
+//! The set-ok/set-failed
 //! handlers apply the scheduling rules of `CardsHandler.SetState` via
 //! `flasher-core` — with one deliberate difference: the C# `SetState`
 //! returned the *next* due card, while these handlers return the *rated*
@@ -119,12 +119,11 @@ use flasher_store::{
     Store, User,
 };
 use flasher_types::{
-    BootstrapResponse, CardDraftSummary, CardEditDraftResponse, CardResponse, CardUpdateRequest,
-    CreateCardRequest, CreateLabelRequest, DeleteLabelRequest, FindCardsResponse, HealthResponse,
-    LabelDeleteConflict, LabelResponse, MAX_TAKE, NewCardDraftResponse, NextCardResponse,
-    PasskeyResponse, PutCardEditDraftRequest, PutNewCardDraftRequest, RegisterStartRequest,
-    RenameLabelRequest, RenamePasskeyRequest, SaveCardEditRequest, SessionResponse,
-    SetCardStateRequest,
+    BootstrapResponse, CardDraftSummary, CardEditDraftResponse, CardResponse, CreateCardRequest,
+    CreateLabelRequest, DeleteLabelRequest, FindCardsResponse, HealthResponse, LabelDeleteConflict,
+    LabelResponse, MAX_TAKE, NewCardDraftResponse, NextCardResponse, PasskeyResponse,
+    PutCardEditDraftRequest, PutNewCardDraftRequest, RegisterStartRequest, RenameLabelRequest,
+    RenamePasskeyRequest, SaveCardEditRequest, SessionResponse, SetCardStateRequest,
 };
 use serde::Deserialize;
 use tokio::net::TcpListener;
@@ -358,9 +357,6 @@ pub enum ApiError {
     /// The prompt of a new card must not be empty (or only whitespace).
     #[error("prompt must not be empty")]
     EmptyPrompt,
-    /// A card update must change at least one field.
-    #[error("update must set at least one of prompt, solution, labels")]
-    EmptyUpdate,
     /// A label set replacement named an unknown label or was empty.
     #[error("{0}")]
     InvalidLabels(String),
@@ -435,7 +431,6 @@ impl IntoResponse for ApiError {
         match self {
             Self::CardNotFound | Self::LabelNotFound => StatusCode::NOT_FOUND.into_response(),
             Self::EmptyPrompt
-            | Self::EmptyUpdate
             | Self::InvalidLabels(_)
             | Self::InvalidLabelName
             | Self::InvalidUsername
@@ -504,10 +499,7 @@ pub fn app(dist_dir: PathBuf, state: AppState) -> Router {
         .route("/cards", post(create_card).get(find_cards))
         .route(
             "/cards/{id}",
-            get(get_card)
-                .put(save_card_edit)
-                .patch(patch_card)
-                .delete(delete_card),
+            get(get_card).put(save_card_edit).delete(delete_card),
         )
         .route(
             "/cards/{id}/draft",
@@ -1177,8 +1169,8 @@ fn auth_internal(err: impl std::fmt::Display) -> ApiError {
     ApiError::Internal(format!("auth: {err}"))
 }
 
-/// `GET /api/labels` — the user's labels (per-user unique names; the two
-/// seed labels `Enabled`/`Disabled` dissolve the old `disabled` flag).
+/// `GET /api/labels` — the user's labels (per-user unique, opaque names;
+/// a fresh database has no seed labels).
 async fn list_labels(
     State(state): State<AppState>,
     CurrentUser(user_id): CurrentUser,
@@ -1446,62 +1438,6 @@ async fn save_card_edit(
         SaveCardEdit::Stale(_) => Err(ApiError::StaleCard),
         SaveCardEdit::NotFound => Err(ApiError::CardNotFound),
     }
-}
-
-/// `PATCH /api/cards/{id}` — a legacy partial update retained for internal
-/// maintenance paths. The card editor uses `PUT` above so its complete
-/// update, revision check and draft deletion are one transaction.
-async fn patch_card(
-    State(state): State<AppState>,
-    CurrentUser(user_id): CurrentUser,
-    Path(id): Path<String>,
-    Json(request): Json<CardUpdateRequest>,
-) -> Result<Json<CardResponse>, ApiError> {
-    if request.prompt.is_none() && request.solution.is_none() && request.labels.is_none() {
-        return Err(ApiError::EmptyUpdate);
-    }
-    if request
-        .prompt
-        .as_deref()
-        .is_some_and(|prompt| prompt.trim().is_empty())
-    {
-        return Err(ApiError::EmptyPrompt);
-    }
-    // The label step goes FIRST (adversarial review 2026-08-01): its
-    // validation (unknown names, empty set) is the only client-error
-    // that can still fail, and it must fail BEFORE any write — a 422
-    // after the content update would leave the card half-patched. The
-    // remaining failure modes of the content step (card gone, database
-    // error) are shared with the label step.
-    let mut updated = match &request.labels {
-        Some(labels) => match state.store.set_card_labels(user_id, &id, labels).await {
-            Ok(card) => card.ok_or(ApiError::CardNotFound)?,
-            Err(
-                err @ (flasher_store::Error::UnknownLabel(_) | flasher_store::Error::EmptyLabelSet),
-            ) => {
-                return Err(ApiError::InvalidLabels(err.to_string()));
-            }
-            Err(err) => return Err(err.into()),
-        },
-        None => state
-            .store
-            .get_card(user_id, &id)
-            .await?
-            .ok_or(ApiError::CardNotFound)?,
-    };
-    if request.prompt.is_some() || request.solution.is_some() {
-        updated = state
-            .store
-            .update_card_fields(
-                user_id,
-                &id,
-                request.prompt.as_deref(),
-                request.solution.as_deref(),
-            )
-            .await?
-            .ok_or(ApiError::CardNotFound)?;
-    }
-    Ok(Json(card_response(updated)))
 }
 
 /// `DELETE /api/cards/{id}` — port of `CardsHandler.Delete`: 204 on

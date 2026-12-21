@@ -36,20 +36,17 @@
 //! sticky) header. Row layout is two
 //! lines: the clamped prompt, then a meta line with badges + due date on
 //! the left and the actions right-aligned on the same line. Row actions:
-//! edit (opens the card editor via the `on_edit` callback) and the
-//! enable/disable toggle (immediate; today it flips the card's single
-//! label Enabled↔Disabled) stay inline; the rare destructive
-//! ones (delete, reset-progress) sit in a per-row "⋯" menu behind a
-//! confirm modal. Toggle and reset
-//! refetch the current window; the toggle's refetch refreshes the badges in
-//! place — or drops the row when the card's new labels miss the active
-//! selection (the sort — `next_time` asc, `id` tie-break — does not
-//! involve labels, so it never re-orders), while a progress
-//! reset moves `next_time` and can genuinely re-order the window.
-//! Deleting the last row of a window beyond the first steps back one window,
-//! any other delete refetches in place so the count stays exact; a toggle
-//! that drops the last row of a later window out of the active selection
-//! steps back the same way.
+//! edit (opens the card editor via the `on_edit` callback) stays inline;
+//! the rare destructive ones (delete, reset-progress) sit in a per-row "⋯"
+//! menu behind a confirm modal. Edit saves and resets refetch the current
+//! window; a saved edit's refetch refreshes the badges in place — or drops
+//! the row when the card's new labels miss the active selection (the sort —
+//! `next_time` asc, `id` tie-break — does not involve labels, so it never
+//! re-orders), while a progress reset moves `next_time` and can genuinely
+//! re-order the window. Deleting the last row of a window beyond the first
+//! steps back one window, any other delete refetches in place so the count
+//! stays exact; an edit that drops the last row of a later window out of the
+//! active selection steps back the same way.
 //!
 //! Loading, error (with retry) and empty states mirror the quiz tab.
 
@@ -94,8 +91,9 @@ const RESIZE_DEBOUNCE: Duration = Duration::from_millis(150);
 /// a tab switch remounts this component — and browser refresh).
 #[cfg(feature = "csr")]
 const STORAGE_LABELS_KEY: &str = "flasher-groom-labels";
-/// The pre-labels filter key (single-select all/enabled/disabled),
-/// translated once into [`STORAGE_LABELS_KEY`] and then removed.
+/// The legacy pre-labels filter key (old single-select all/enabled/disabled
+/// value); dropped once when seen instead of translated into
+/// [`STORAGE_LABELS_KEY`].
 #[cfg(feature = "csr")]
 const OLD_STORAGE_FILTER_KEY: &str = "flasher-groom-filter";
 /// See [`STORAGE_LABELS_KEY`].
