@@ -26,10 +26,16 @@ Safety rules (all enforced before anything is removed):
         layout is active and every entry inside is older than `--cache-age-days`.
       - Stale `incremental/<prefix>-<hash>` sessions older than `--cache-age-days`
         (always keeping the newest session per crate prefix).
-      - Superseded Cargo 1.100 `build/<crate>/<16hex>` dirs older than
-        `--cache-age-days` AND at least `--cache-age-days` older than that
-        crate's newest hash (preserving every active profile/feature/target
-        hash of the current build generation across idle periods).
+      - Superseded Cargo 1.100 `build/<crate>/<16hex>` dirs:
+          * Active group (`newest_mt > cutoff`): preserve every same-generation
+            hash within `--cache-age-days` of that crate's newest hash (keeping
+            all active profile/feature/target hashes); prune older generations
+            that are both past `--cache-age-days` and at least that much older
+            than the newest hash.
+          * Idle group (`newest_mt <= cutoff`): retain the newest hash and
+            prune every older hash in the group, so crates that stopped
+            building eventually release all superseded generations.
+        The newest hash per crate is ALWAYS retained.
   * Candidate symlinks are never followed or removed; nested symlinks inside a
     pruned directory are unlinked with their parent without following targets.
 
@@ -260,12 +266,82 @@ def hold_target_cargo_locks(target_root: Path):
         yield locked
 
 
+def audit_profile_cache(
+    prof: Path, min_age_days: float, now: float
+) -> dict[str, list[tuple[Path, int]]]:
+    """Return prunable `(entry_path, bytes)` entries for one profile dir."""
+    age_secs = min_age_days * 86400.0
+    cutoff = now - age_secs
+    categories: dict[str, list[tuple[Path, int]]] = {
+        "legacy_deps_fingerprint": [],
+        "legacy_flat_build": [],
+        "stale_incremental": [],
+        "superseded_build_hashes": [],
+    }
+    if prof.is_symlink() or not prof.is_dir():
+        return categories
+
+    nested = has_nested_cargo_1100_layout(prof)
+    if nested:
+        for legacy_name in ("deps", ".fingerprint"):
+            p = prof / legacy_name
+            if p.is_dir() and not p.is_symlink():
+                mt, sz = tree_stats(p)
+                if mt <= cutoff:
+                    categories["legacy_deps_fingerprint"].append((p, sz))
+
+    build_dir = prof / "build"
+    if build_dir.is_dir() and not build_dir.is_symlink():
+        for entry in sorted(build_dir.iterdir()):
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            if LEGACY_FLAT_RE.match(entry.name):
+                if nested:
+                    mt, sz = tree_stats(entry)
+                    if mt <= cutoff:
+                        categories["legacy_flat_build"].append((entry, sz))
+            else:
+                scored: list[tuple[float, int, Path]] = []
+                try:
+                    sub_entries = list(entry.iterdir())
+                except OSError:
+                    continue
+                for h in sub_entries:
+                    if not h.is_symlink() and h.is_dir() and HEX16_RE.match(h.name):
+                        mt, sz = tree_stats(h)
+                        scored.append((mt, sz, h))
+                if len(scored) > 1:
+                    scored.sort(key=lambda x: x[0], reverse=True)
+                    newest_mt = scored[0][0]
+                    idle_group = newest_mt <= cutoff
+                    for mt, sz, h in scored[1:]:
+                        if idle_group or (
+                            mt <= cutoff and (newest_mt - mt) >= age_secs
+                        ):
+                            categories["superseded_build_hashes"].append((h, sz))
+
+    inc_dir = prof / "incremental"
+    if inc_dir.is_dir() and not inc_dir.is_symlink():
+        by_prefix: dict[str, list[tuple[float, int, Path]]] = {}
+        for entry in inc_dir.iterdir():
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            prefix = entry.name.rsplit("-", 1)[0]
+            mt, sz = tree_stats(entry)
+            by_prefix.setdefault(prefix, []).append((mt, sz, entry))
+        for group in by_prefix.values():
+            group.sort(key=lambda x: x[0], reverse=True)
+            for mt, sz, entry in group[1:]:
+                if mt <= cutoff:
+                    categories["stale_incremental"].append((entry, sz))
+
+    return categories
+
+
 def audit_primary_cache(
     target_root: Path, min_age_days: float, now: float
 ) -> dict[str, list[tuple[Path, Path, int]]]:
     """Return prunable `(profile_dir, entry_path, bytes)` grouped by category."""
-    age_secs = min_age_days * 86400.0
-    cutoff = now - age_secs
     categories: dict[str, list[tuple[Path, Path, int]]] = {
         "legacy_deps_fingerprint": [],
         "legacy_flat_build": [],
@@ -276,60 +352,70 @@ def audit_primary_cache(
         return categories
 
     for prof in find_profile_dirs(target_root):
-        nested = has_nested_cargo_1100_layout(prof)
-        if nested:
-            for legacy_name in ("deps", ".fingerprint"):
-                p = prof / legacy_name
-                if p.is_dir() and not p.is_symlink():
-                    mt, sz = tree_stats(p)
-                    if mt <= cutoff:
-                        categories["legacy_deps_fingerprint"].append((prof, p, sz))
-
-        build_dir = prof / "build"
-        if build_dir.is_dir() and not build_dir.is_symlink():
-            for entry in sorted(build_dir.iterdir()):
-                if entry.is_symlink() or not entry.is_dir():
-                    continue
-                if LEGACY_FLAT_RE.match(entry.name):
-                    if nested:
-                        mt, sz = tree_stats(entry)
-                        if mt <= cutoff:
-                            categories["legacy_flat_build"].append((prof, entry, sz))
-                else:
-                    scored: list[tuple[float, int, Path]] = []
-                    try:
-                        sub_entries = list(entry.iterdir())
-                    except OSError:
-                        continue
-                    for h in sub_entries:
-                        if not h.is_symlink() and h.is_dir() and HEX16_RE.match(h.name):
-                            mt, sz = tree_stats(h)
-                            scored.append((mt, sz, h))
-                    if len(scored) > 1:
-                        scored.sort(key=lambda x: x[0], reverse=True)
-                        newest_mt = scored[0][0]
-                        for mt, sz, h in scored[1:]:
-                            if mt <= cutoff and (newest_mt - mt) >= age_secs:
-                                categories["superseded_build_hashes"].append(
-                                    (prof, h, sz)
-                                )
-
-        inc_dir = prof / "incremental"
-        if inc_dir.is_dir() and not inc_dir.is_symlink():
-            by_prefix: dict[str, list[tuple[float, int, Path]]] = {}
-            for entry in inc_dir.iterdir():
-                if entry.is_symlink() or not entry.is_dir():
-                    continue
-                prefix = entry.name.rsplit("-", 1)[0]
-                mt, sz = tree_stats(entry)
-                by_prefix.setdefault(prefix, []).append((mt, sz, entry))
-            for group in by_prefix.values():
-                group.sort(key=lambda x: x[0], reverse=True)
-                for mt, sz, entry in group[1:]:
-                    if mt <= cutoff:
-                        categories["stale_incremental"].append((prof, entry, sz))
+        live = audit_profile_cache(prof, min_age_days, now)
+        for cname, items in live.items():
+            for entry, sz in items:
+                categories[cname].append((prof, entry, sz))
 
     return categories
+
+
+def prune_profile_cache(
+    target_root: Path,
+    prof: Path,
+    planned: list[tuple[Path, str]],
+    min_age_days: float,
+) -> tuple[int, int]:
+    """Delete planned entries that remain eligible in the live profile cache.
+
+    Callers must hold the Cargo/Trunk locks for `target_root` and `prof`.
+    Re-audits `prof` at the current time so a stale plan cannot delete a crate's
+    newly retained newest hash or a hash that became same-generation after an
+    idle-to-active transition. Returns `(removed_count, freed_bytes)`.
+    """
+    resolved_root = target_root.resolve()
+    live = audit_profile_cache(prof, min_age_days, time.time())
+    eligible: dict[str, set[Path]] = {
+        cname: {entry for entry, _sz in items}
+        for cname, items in live.items()
+    }
+    removed = 0
+    freed = 0
+    for entry, cname in planned:
+        if entry not in eligible.get(cname, set()):
+            print(f"  skip (no longer eligible): {entry}", file=sys.stderr)
+            continue
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            resolved_entry = entry.resolve()
+        except OSError:
+            continue
+        if not resolved_entry.is_relative_to(resolved_root) or resolved_entry == resolved_root:
+            print(
+                f"  skip (outside target root): {entry}",
+                file=sys.stderr,
+            )
+            continue
+        live_cutoff = time.time() - min_age_days * 86400.0
+        mt, size = tree_stats(entry)
+        if mt > live_cutoff:
+            print(
+                f"  skip (touched during run): {entry}",
+                file=sys.stderr,
+            )
+            continue
+        try:
+            shutil.rmtree(entry)
+        except OSError as exc:
+            print(
+                f"  skip (remove failed: {exc}): {entry}",
+                file=sys.stderr,
+            )
+            continue
+        removed += 1
+        freed += size
+    return removed, freed
 
 
 def parse_worktrees() -> list[dict]:
@@ -645,7 +731,6 @@ def main() -> int:
         cache_removed = 0
         cache_freed = 0
         for (target_root, prof), entries in by_profile.items():
-            resolved_root = target_root.resolve()
             with hold_cargo_locks(target_root, prof) as locked_ok:
                 if not locked_ok:
                     print(
@@ -653,38 +738,12 @@ def main() -> int:
                         file=sys.stderr,
                     )
                     continue
-                for entry, _cname in entries:
-                    if entry.is_symlink() or not entry.is_dir():
-                        continue
-                    try:
-                        resolved_entry = entry.resolve()
-                    except OSError:
-                        continue
-                    if not resolved_entry.is_relative_to(resolved_root) or resolved_entry == resolved_root:
-                        print(
-                            f"  skip (outside target root): {entry}",
-                            file=sys.stderr,
-                        )
-                        continue
-                    live_cutoff = time.time() - args.cache_age_days * 86400.0
-                    mt, size = tree_stats(entry)
-                    if mt > live_cutoff:
-                        print(
-                            f"  skip (touched during run): {entry}",
-                            file=sys.stderr,
-                        )
-                        continue
-                    try:
-                        shutil.rmtree(entry)
-                    except OSError as exc:
-                        print(
-                            f"  skip (remove failed: {exc}): {entry}",
-                            file=sys.stderr,
-                        )
-                        continue
-                    cache_removed += 1
-                    cache_freed += size
-                    freed += size
+                removed, freed_here = prune_profile_cache(
+                    target_root, prof, entries, args.cache_age_days
+                )
+                cache_removed += removed
+                cache_freed += freed_here
+                freed += freed_here
         print(
             f"  pruned {cache_removed} stale primary cache dir(s) ({human(cache_freed)})"
         )
