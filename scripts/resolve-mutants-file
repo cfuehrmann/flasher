@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Normalize a `--file` argument for `cargo mutants` and fail closed.
+
+`cargo mutants` silently examines zero mutants when `--file` matches
+nothing, so a crate-relative path passed to the root workspace (which
+wants `crates/<crate>/src/...`) or a repo-root-relative path passed to
+the leptos workspace (which wants `src/...`) looks like a passing run.
+
+This helper accepts both spellings (plus `<crate>/src/...` and absolute
+paths under the repo root), normalizes to the exact form the target
+`cargo mutants` expects, and verifies the result matches at least one
+listed source file by running `cargo mutants --list-files --file
+<normalized>` itself — so glob semantics (`[^...]`, `{a,b}`, embedded
+`**`, invalid-glob errors) and `.cargo/mutants.toml` `exclude_globs`
+match the real run exactly, with no reimplemented matcher. A typo,
+nonexistent path, excluded file, or zero-match glob exits 1 instead of
+silently testing nothing; a valid file with no mutable constructs still
+succeeds (`--list-files` lists source files, not mutants).
+
+Usage:
+    scripts/resolve-mutants-file --crate <crate> -- <pattern>
+    scripts/resolve-mutants-file --web -- <pattern>
+
+Prints only the normalized path/glob to stdout on success; diagnostics
+go to stderr. Stdlib only.
+"""
+
+import argparse
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+WEB_DIR = Path("frontends") / "leptos"
+
+
+class ResolveError(ValueError):
+    """A pattern that cannot be normalized or matches no source file."""
+
+
+def _parts(pattern: str, root: Path) -> list[str]:
+    """Split a pattern into clean segments, rejecting escapes.
+
+    Strips a repo-root absolute prefix and `./`/empty/`.` segments while
+    preserving glob metacharacters (`*`, `?`, `[...]`). Rejects empty
+    patterns, absolute paths outside `root`, and any `..` segment.
+    """
+    pat = pattern.strip()
+    if not pat:
+        raise ResolveError("empty --file pattern")
+    if pat.startswith("/"):
+        root_str = str(root)
+        if pat == root_str:
+            raise ResolveError(f"pattern {pattern!r} is the repo root, not a file")
+        if not pat.startswith(root_str + "/"):
+            raise ResolveError(
+                f"absolute path {pattern!r} is outside the repo root {root}"
+            )
+        pat = pat[len(root_str) + 1:]
+    parts = [seg for seg in pat.split("/") if seg not in ("", ".")]
+    if any(seg == ".." for seg in parts):
+        raise ResolveError(f"pattern {pattern!r} escapes the repo root ('..')")
+    if not parts:
+        raise ResolveError(f"pattern {pattern!r} does not name a file")
+    return parts
+
+
+def _known_crates(root: Path) -> set[str]:
+    crates_dir = root / "crates"
+    if not crates_dir.is_dir():
+        return set()
+    return {
+        entry.name
+        for entry in crates_dir.iterdir()
+        if entry.is_dir() and (entry / "Cargo.toml").is_file()
+    }
+
+
+def _check_crate(crate: str, root: Path) -> None:
+    if (
+        not crate
+        or not crate.strip()
+        or any(ch.isspace() for ch in crate)
+        or "/" in crate
+        or "\\" in crate
+        or ".." in crate
+    ):
+        raise ResolveError(f"invalid crate name {crate!r}")
+    manifest = root / "crates" / crate / "Cargo.toml"
+    if not manifest.is_file():
+        raise ResolveError(
+            f"unknown crate {crate!r}: {manifest} not found "
+            f"(root crates live under crates/<crate>/)"
+        )
+    try:
+        with manifest.open("rb") as handle:
+            name = tomllib.load(handle).get("package", {}).get("name")
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ResolveError(f"cannot read {manifest}: {exc}") from exc
+    if name != crate:
+        raise ResolveError(
+            f"crate {crate!r}: {manifest} declares package name {name!r}"
+        )
+
+
+def normalize_root(crate: str, pattern: str, root: Path = ROOT) -> str:
+    """Normalize `pattern` to `crates/<crate>/...` for `-p <crate>`."""
+    _check_crate(crate, root)
+    parts = _parts(pattern, root)
+    if parts[0] == "crates":
+        if len(parts) < 2:
+            raise ResolveError(f"pattern {pattern!r} does not name a file in {crate!r}")
+        if parts[1] != crate:
+            raise ResolveError(
+                f"pattern {pattern!r} targets crate {parts[1]!r}, not {crate!r}"
+            )
+        return "/".join(parts)
+    if parts[0] == "frontends":
+        raise ResolveError(
+            f"pattern {pattern!r} targets frontends/leptos; "
+            "use `mise run mutants-web` (or --web) for it"
+        )
+    if parts[0] in _known_crates(root) and parts[0] != crate:
+        raise ResolveError(
+            f"pattern {pattern!r} targets crate {parts[0]!r}, not {crate!r}"
+        )
+    if parts[0] == crate:
+        rest = parts[1:]
+        if not rest:
+            raise ResolveError(f"pattern {pattern!r} does not name a file in {crate!r}")
+        return "/".join(["crates", crate, *rest])
+    return "/".join(["crates", crate, *parts])
+
+
+def normalize_web(pattern: str, root: Path = ROOT) -> str:
+    """Normalize `pattern` to package-relative `src/...` for the leptos crate."""
+    manifest = root / WEB_DIR / "Cargo.toml"
+    if not manifest.is_file():
+        raise ResolveError(f"leptos manifest {manifest} not found")
+    parts = _parts(pattern, root)
+    if parts[0] == "frontends":
+        if len(parts) >= 2 and parts[1] == "leptos":
+            rest = parts[2:]
+            if not rest:
+                raise ResolveError(f"pattern {pattern!r} does not name a file")
+            return "/".join(rest)
+        raise ResolveError(f"pattern {pattern!r} is outside {WEB_DIR} (frontends/leptos)")
+    if parts[0] == "crates":
+        raise ResolveError(
+            f"pattern {pattern!r} targets a root-workspace crate; "
+            "use `mise run mutants <crate>` (or --crate) for it"
+        )
+    if parts[0] in _known_crates(root):
+        raise ResolveError(
+            f"pattern {pattern!r} targets crate {parts[0]!r}, not frontends/leptos"
+        )
+    return "/".join(parts)
+
+
+def list_files(
+    crate: str | None, file_pattern: str, root: Path = ROOT
+) -> list[str]:
+    """Run `cargo mutants --list-files --file <pattern>` for the package.
+
+    Deliberately without `--no-config`: `.cargo/mutants.toml`
+    `exclude_globs` (e.g. `crates/flasher-e2e/**`) must apply, so an
+    excluded crate lists zero files and fails closed. Passing the
+    pattern to cargo-mutants itself gives exact glob parity (negated
+    classes, braces, embedded `**`, invalid-glob errors) for free.
+    """
+    if crate is None:
+        cmd = [
+            "cargo", "mutants", "--list-files",
+            "--manifest-path", "frontends/leptos/Cargo.toml",
+            "--no-default-features", "--features", "ssr",
+            "--file", file_pattern,
+        ]
+    else:
+        cmd = [
+            "cargo", "mutants", "--list-files",
+            "-p", crate, "--file", file_pattern,
+        ]
+    try:
+        proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+    except OSError as exc:
+        raise ResolveError(f"cannot run `{' '.join(cmd)}`: {exc}") from exc
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise ResolveError(
+            f"`{' '.join(cmd)}` exited {proc.returncode}: {detail}"
+        )
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def resolve(crate: str | None, pattern: str, root: Path = ROOT) -> str:
+    """Normalize `pattern` and verify cargo-mutants lists a file for it."""
+    if crate is None:
+        normalized = normalize_web(pattern, root)
+        target = "frontends/leptos"
+    else:
+        normalized = normalize_root(crate, pattern, root)
+        target = f"crates/{crate}"
+    files = list_files(crate, normalized, root)
+    if not files:
+        raise ResolveError(
+            f"pattern {pattern!r} (normalized: {normalized!r}) matches no "
+            f"source file in {target} per `cargo mutants --list-files`; "
+            "check the spelling — refusing a silent zero-mutant run"
+        )
+    return normalized
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Normalize a cargo-mutants --file pattern (crate-relative or "
+            "repo-root-relative) and fail closed if it matches no source file."
+        )
+    )
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--crate", metavar="CRATE",
+                      help="root-workspace crate (files under crates/<crate>/)")
+    mode.add_argument("--web", action="store_true",
+                      help="detached leptos workspace (frontends/leptos)")
+    parser.add_argument("pattern", help="source file or glob, e.g. src/lib.rs")
+    args = parser.parse_args(argv)
+    try:
+        normalized = resolve(None if args.web else args.crate, args.pattern)
+    except ResolveError as exc:
+        print(f"resolve-mutants-file: error: {exc}", file=sys.stderr)
+        return 1
+    print(normalized)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
