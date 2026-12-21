@@ -169,6 +169,62 @@ class ReapCacheAuditTests(unittest.TestCase):
         for p in (newest, same_gen, older_gen):
             self.assertTrue(p.exists())
 
+    def test_apply_recheck_keeps_sole_hash_when_newest_disappears(self):
+        base = self.prof / "build" / "somecrate"
+        make_file(base / "1111111111111111" / "out.txt")
+        make_file(base / "2222222222222222" / "out.txt")
+        when = self.now - 8 * DAY
+        set_mtime_tree(base / "1111111111111111", when)
+        set_mtime_tree(base / "2222222222222222", when)
+        cats = self.audit()
+        planned = [
+            (entry, "superseded_build_hashes")
+            for entry in entries_for(cats, "superseded_build_hashes")
+        ]
+        self.assertEqual(len(planned), 1)
+        planned_entry = planned[0][0]
+        retained = (
+            base / "2222222222222222"
+            if planned_entry == base / "1111111111111111"
+            else base / "1111111111111111"
+        )
+        self.assertTrue(retained.exists())
+        # The retained equal-mtime sibling disappears before apply runs.
+        shutil.rmtree(retained)
+        removed, freed = reap.prune_profile_cache(
+            self.root, self.prof, planned, 7
+        )
+        self.assertEqual((removed, freed), (0, 0))
+        self.assertTrue(planned_entry.exists())
+        self.assertEqual(
+            [p.name for p in base.iterdir()], [planned_entry.name]
+        )
+
+    def test_apply_recheck_preserves_same_generation_after_idle_to_active(self):
+        base = self.prof / "build" / "somecrate"
+        newest = make_file(base / "aaaaaaaaaaaaaaaa" / "out.txt")
+        older = make_file(base / "bbbbbbbbbbbbbbbb" / "out.txt")
+        set_mtime_tree(base / "aaaaaaaaaaaaaaaa", self.now - 8 * DAY)
+        set_mtime_tree(base / "bbbbbbbbbbbbbbbb", self.now - 8 * DAY - 3600)
+        cats = self.audit()
+        planned = [
+            (entry, "superseded_build_hashes")
+            for entry in entries_for(cats, "superseded_build_hashes")
+        ]
+        self.assertEqual(
+            planned, [(base / "bbbbbbbbbbbbbbbb", "superseded_build_hashes")]
+        )
+        # A fresh build arrives before apply. The newest is now 4d old (active),
+        # so the 8d-old hash is within the same-generation window and retained.
+        fresh = make_file(base / "cccccccccccccccc" / "out.txt")
+        set_mtime_tree(base / "cccccccccccccccc", self.now - 4 * DAY)
+        removed, freed = reap.prune_profile_cache(
+            self.root, self.prof, planned, 7
+        )
+        self.assertEqual((removed, freed), (0, 0))
+        for p in (newest, older, fresh):
+            self.assertTrue(p.exists())
+
     def test_symlink_entries_are_never_candidates(self):
         outside = make_file(Path(self.tmp.name) / "outside" / "keep.txt")
         set_mtime_tree(Path(self.tmp.name) / "outside", self.now - 30 * DAY)
@@ -306,6 +362,21 @@ class ReapIntegrationTests(unittest.TestCase):
         self.assertFalse(victim.exists())
         self.assertTrue(link.is_symlink())
         self.assertTrue(outside.exists())
+
+    def test_apply_prunes_idle_group_keeping_newest_hash(self):
+        prof = self.repo / "target" / "debug"
+        base = prof / "build" / "somecrate"
+        hashes = [f"{i:016x}" for i in range(1, 6)]
+        for idx, h in enumerate(hashes):
+            make_file(base / h / "out.txt")
+            age = 8 * DAY + idx * 3600
+            set_mtime_tree(base / h, time.time() - age)
+        result = self.run_reap("--apply", "--prune-cache")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("pruned 4 stale primary cache dir(s)", result.stdout)
+        self.assertTrue((base / hashes[0]).exists())
+        for h in hashes[1:]:
+            self.assertFalse((base / h).exists())
 
     def test_gate_latest_log_target_is_protected(self):
         out = self.repo / "test-output"
