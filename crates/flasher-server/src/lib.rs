@@ -692,9 +692,15 @@ pub async fn serve(
     dist_dir: PathBuf,
     state: AppState,
 ) -> std::io::Result<()> {
-    axum::serve(listener, app(dist_dir, state))
+    let store = state.store.clone();
+    let result = axum::serve(listener, app(dist_dir, state))
         .with_graceful_shutdown(shutdown_signal())
-        .await
+        .await;
+    // Await the pool close so every SQLite worker runs `sqlite3_close`
+    // (checkpointing the WAL) before `serve` returns and the process
+    // can exit; merely dropping the store would not wait for it.
+    store.close().await;
+    result
 }
 
 async fn shutdown_signal() {

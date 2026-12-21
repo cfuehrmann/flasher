@@ -1813,6 +1813,285 @@ async fn backup_rotation_keeps_only_the_newest_ten() -> TestResult {
 }
 
 #[tokio::test]
+async fn unknown_future_migration_fails_before_any_backup_and_preserves_existing() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("flasher.sqlite");
+
+    {
+        let store = Store::connect(&path).await?;
+        store.create_user("alice").await?;
+        // A migration this build does not know (e.g. written by a newer
+        // binary): history validation must reject it.
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations
+             (version, description, installed_on, success, checksum, execution_time)
+             VALUES (7, 'future migration', CURRENT_TIMESTAMP, 1, ?, 0)",
+        )
+        .bind(vec![7_u8; 48])
+        .execute(store.pool())
+        .await?;
+    }
+
+    // A genuine pre-migration backup from an earlier upgrade exists.
+    let backups = dir.path().join("backups");
+    std::fs::create_dir_all(&backups)?;
+    let genuine = backups.join("flasher.sqlite-20200101-000000.db");
+    std::fs::write(&genuine, b"genuine pre-migration snapshot")?;
+
+    // Repeated refused startups (systemd `Restart=on-failure`) must
+    // fail loudly each time without creating or evicting any backup.
+    for _ in 0..3 {
+        assert!(matches!(
+            Store::connect(&path).await,
+            Err(Error::MigrationHistoryNotCurrent)
+        ));
+    }
+    assert_eq!(
+        backup_names(dir.path())?,
+        ["flasher.sqlite-20200101-000000.db"],
+        "refused startup created or evicted a backup"
+    );
+    assert_eq!(std::fs::read(&genuine)?, b"genuine pre-migration snapshot");
+    Ok(())
+}
+
+#[tokio::test]
+async fn close_awaits_pool_shutdown_and_checkpoints_the_wal() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("flasher.sqlite");
+
+    let store = Store::connect(&path).await?;
+    store.create_user("alice").await?;
+    store.close().await;
+
+    // The awaited close checkpointed the WAL and shut the pool down:
+    // no non-empty `-wal` remains and further queries fail.
+    let wal_len = std::fs::metadata(wal_path(&path)).map_or(0, |metadata| metadata.len());
+    assert_eq!(wal_len, 0, "WAL must be checkpointed by close().await");
+    assert!(store.count_users().await.is_err());
+    Ok(())
+}
+
+#[test]
+fn backup_rotation_prunes_the_oldest_same_second_backup_first() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let backups = dir.path().join("backups");
+    std::fs::create_dir_all(&backups)?;
+    let stamp = "20200101-000000";
+    std::fs::write(backups.join(format!("flasher.sqlite-{stamp}.db")), b"b")?;
+    for suffix in 1..=10 {
+        std::fs::write(
+            backups.join(format!("flasher.sqlite-{stamp}-{suffix}.db")),
+            b"b",
+        )?;
+    }
+
+    super::prune_backups(&backups, "flasher.sqlite")?;
+
+    let names = backup_names(dir.path())?;
+    assert_eq!(names.len(), 10, "backups: {names:?}");
+    assert!(
+        !names
+            .iter()
+            .any(|n| n == &format!("flasher.sqlite-{stamp}.db")),
+        "the oldest (unsuffixed) backup must be pruned: {names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|n| n == &format!("flasher.sqlite-{stamp}-10.db")),
+        "the newest (-10) backup must survive: {names:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn backup_sort_key_orders_the_suffix_numerically() {
+    let key = super::backup_sort_key;
+    let stamp = "20200101-000000";
+    assert_eq!(
+        key("flasher.sqlite", &format!("flasher.sqlite-{stamp}.db")),
+        (stamp.to_owned(), 0)
+    );
+    assert_eq!(
+        key("flasher.sqlite", &format!("flasher.sqlite-{stamp}-1.db")),
+        (stamp.to_owned(), 1)
+    );
+    assert_eq!(
+        key("flasher.sqlite", &format!("flasher.sqlite-{stamp}-2.db")),
+        (stamp.to_owned(), 2)
+    );
+    assert_eq!(
+        key("flasher.sqlite", &format!("flasher.sqlite-{stamp}-10.db")),
+        (stamp.to_owned(), 10)
+    );
+    assert_eq!(
+        key("flasher.sqlite", &format!("flasher.sqlite-{stamp}-2.DB")),
+        (stamp.to_owned(), 2)
+    );
+    // A non-numeric suffix, an over-long timestamp, and a trailing
+    // dash are not creation suffixes: the whole stem sorts with 0.
+    assert_eq!(
+        key("flasher.sqlite", &format!("flasher.sqlite-{stamp}-x.db")),
+        (format!("{stamp}-x"), 0)
+    );
+    assert_eq!(
+        key("flasher.sqlite", "flasher.sqlite-20200101-0000000-5.db"),
+        ("20200101-0000000-5".to_owned(), 0)
+    );
+    assert_eq!(
+        key("flasher.sqlite", &format!("flasher.sqlite-{stamp}-.db")),
+        (format!("{stamp}-"), 0)
+    );
+    // A different database name is not stripped at all.
+    assert_eq!(
+        key("flasher.sqlite", &format!("other-{stamp}.db")),
+        (format!("other-{stamp}.db"), 0)
+    );
+    // Only a `.db` extension is stripped: another extension keeps the
+    // whole body (its `-3.txt` tail is not a numeric suffix).
+    assert_eq!(
+        key("flasher.sqlite", &format!("flasher.sqlite-{stamp}-3.txt")),
+        (format!("{stamp}-3.txt"), 0)
+    );
+    // Bodies shorter than the extension, and a body that is exactly
+    // the extension, keep/shed exactly as coded.
+    assert_eq!(
+        key("flasher.sqlite", "flasher.sqlite-x"),
+        ("x".to_owned(), 0)
+    );
+    assert_eq!(key("flasher.sqlite", "flasher.sqlite-"), (String::new(), 0));
+    assert_eq!(
+        key("flasher.sqlite", "flasher.sqlite-.db"),
+        (String::new(), 0)
+    );
+}
+
+#[test]
+fn parent_dir_and_backup_names_pin_the_disk_layout() {
+    assert_eq!(
+        super::parent_dir(std::path::Path::new("flasher.db")),
+        std::path::Path::new(".")
+    );
+    assert_eq!(
+        super::parent_dir(std::path::Path::new("nested/flasher.db")),
+        std::path::Path::new("nested")
+    );
+    assert_eq!(
+        super::parent_dir(std::path::Path::new("/var/lib/flasher.db")),
+        std::path::Path::new("/var/lib")
+    );
+    assert_eq!(
+        super::parent_dir(std::path::Path::new("")),
+        std::path::Path::new(".")
+    );
+    assert_eq!(
+        super::parent_dir(std::path::Path::new("/")),
+        std::path::Path::new(".")
+    );
+    let stamp = "20200101-000000";
+    assert_eq!(
+        super::backup_target_name("flasher.sqlite", stamp, 0),
+        format!("flasher.sqlite-{stamp}.db")
+    );
+    assert_eq!(
+        super::backup_target_name("flasher.sqlite", stamp, 1),
+        format!("flasher.sqlite-{stamp}-1.db")
+    );
+    assert_eq!(
+        super::backup_target_name("flasher.sqlite", stamp, 10),
+        format!("flasher.sqlite-{stamp}-10.db")
+    );
+    assert_eq!(
+        super::backup_temp_name("flasher.sqlite", 4242, 7),
+        ".tmp-flasher.sqlite-4242-7.db"
+    );
+}
+
+#[test]
+fn move_temp_backup_never_clobbers_an_existing_backup() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let backups = dir.path().join("backups");
+    std::fs::create_dir_all(&backups)?;
+    let stamp = "20200101-000000";
+    let existing = backups.join(super::backup_target_name("flasher.sqlite", stamp, 0));
+    std::fs::write(&existing, b"existing")?;
+    let temp = backups.join(".tmp-flasher.sqlite-4242-7.db");
+    std::fs::write(&temp, b"snapshot")?;
+
+    super::move_temp_backup_to_target(&temp, &backups, "flasher.sqlite", stamp)?;
+
+    assert_eq!(std::fs::read(&existing)?, b"existing");
+    let linked = backups.join(super::backup_target_name("flasher.sqlite", stamp, 1));
+    assert_eq!(std::fs::read(&linked)?, b"snapshot");
+    assert!(!temp.exists(), "the temp file must be consumed");
+
+    // With every candidate name taken, linking fails and only the
+    // caller's own temp file is removed.
+    for attempt in 2..super::BACKUP_NAME_ATTEMPTS {
+        std::fs::write(
+            backups.join(super::backup_target_name("flasher.sqlite", stamp, attempt)),
+            b"taken",
+        )?;
+    }
+    let temp2 = backups.join(".tmp-flasher.sqlite-4242-8.db");
+    std::fs::write(&temp2, b"snapshot2")?;
+    let result = super::move_temp_backup_to_target(&temp2, &backups, "flasher.sqlite", stamp);
+    assert!(matches!(result, Err(Error::Io(_))), "got: {result:?}");
+    assert!(!temp2.exists(), "only the temp file may be removed");
+    assert_eq!(std::fs::read(&existing)?, b"existing");
+
+    // A non-collision failure (the temp snapshot is missing) surfaces
+    // immediately with its own kind, instead of being retried as a
+    // collision until the candidate names are exhausted.
+    let missing = backups.join(".tmp-flasher.sqlite-4242-missing.db");
+    let result = super::move_temp_backup_to_target(&missing, &backups, "flasher.sqlite", stamp);
+    match result {
+        Err(Error::Io(err)) => {
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "got: {err:?}");
+        }
+        other => {
+            return Err(format!("missing temp must fail with NotFound, got: {other:?}").into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_rejects_non_utf8_database_file_name() -> TestResult {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir = tempfile::tempdir()?;
+    let bad_name = std::ffi::OsStr::from_bytes(b"bad\xff.db");
+    let path = dir.path().join(bad_name);
+    let store = Store::connect_in_memory().await?;
+
+    let result = super::backup_before_migration(store.pool(), &path).await;
+    assert!(matches!(result, Err(Error::Io(_))), "got: {result:?}");
+    assert!(
+        !dir.path().join("backups").exists(),
+        "the name must be rejected before any backup directory is made"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn backup_rejects_non_utf8_parent_path() -> TestResult {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir = tempfile::tempdir()?;
+    let bad_dir = std::ffi::OsStr::from_bytes(b"bad\xffdir");
+    let path = dir.path().join(bad_dir).join("flasher.db");
+    let store = Store::connect_in_memory().await?;
+
+    let result = super::backup_before_migration(store.pool(), &path).await;
+    assert!(matches!(result, Err(Error::Io(_))), "got: {result:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn list_users_returns_all_users_in_id_order() -> TestResult {
     let store = Store::connect_in_memory().await?;
 

@@ -8,6 +8,7 @@ mod types;
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sqlx::SqlitePool;
@@ -250,9 +251,7 @@ impl Store {
     pub async fn connect(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref();
         let existed_nonempty = std::fs::metadata(path).is_ok_and(|metadata| metadata.len() > 0);
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
+        std::fs::create_dir_all(parent_dir(path))?;
         let options = Self::connect_options().filename(path);
         let pool = SqlitePoolOptions::new().connect_with(options).await?;
         if existed_nonempty && migration_work_pending(&pool).await? {
@@ -291,6 +290,15 @@ impl Store {
     #[must_use]
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
+    }
+
+    /// Gracefully closes the pool, awaiting every `SQLite` connection
+    /// worker thread so each connection runs `sqlite3_close` (which
+    /// checkpoints the WAL) before this returns. Dropping the store
+    /// alone only drops the channel sender and does not wait for that
+    /// checkpoint to finish.
+    pub async fn close(&self) {
+        self.pool.close().await;
     }
 
     // ---------------------------------------------------------------- users
@@ -1665,10 +1673,7 @@ async fn run_migrations(pool: &SqlitePool) -> Result<(), Error> {
         .copied();
 
     if missing_version.is_some() {
-        if applied_versions != [1, 2, 3, 4]
-            || !legacy_metadata_is_authentic(&applied_migrations)
-            || !current_schema_is_present(pool).await?
-        {
+        if !legacy_history_is_valid(pool, &applied_versions, &applied_migrations).await? {
             return Err(Error::MigrationHistoryNotCurrent);
         }
         migrator.set_ignore_missing(true);
@@ -1676,6 +1681,21 @@ async fn run_migrations(pool: &SqlitePool) -> Result<(), Error> {
 
     migrator.run(pool).await?;
     Ok(())
+}
+
+/// Whether the applied history is exactly the one legacy history that
+/// may be squashed: the complete `0001`–`0004` versions, authentic
+/// metadata, and the schema those migrations produced. Shared by
+/// [`run_migrations`] and the pre-backup validation in
+/// [`migration_work_pending`] so both judge a history identically.
+async fn legacy_history_is_valid(
+    pool: &SqlitePool,
+    applied_versions: &[i64],
+    applied: &[AppliedMigration],
+) -> Result<bool, Error> {
+    Ok(applied_versions == [1, 2, 3, 4]
+        && legacy_metadata_is_authentic(applied)
+        && current_schema_is_present(pool).await?)
 }
 
 /// Returns applied migrations, or an empty list for a new database.
@@ -1887,83 +1907,169 @@ fn now_millis() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// Whether running the embedded migrations would do any work:
-/// either an applied version is missing from the embedded set (the
-/// legacy `0001`–`0004` history awaiting its squash), or an embedded
-/// migration has not been applied yet. A brand-new database (no applied
-/// migrations) counts as pending; the caller additionally gates on the
-/// file having pre-existed non-empty, so fresh databases never trigger
-/// a backup.
+/// The directory containing `path`. A bare relative path such as
+/// `flasher.db` has an empty parent in `Path` terms; that means the
+/// current directory (`.`), so `<cwd>/backups` is used consistently.
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// Whether running the embedded migrations would do any work, after
+/// validating the applied history exactly as [`run_migrations`] will:
+///
+/// - a brand-new database (no applied migrations) counts as pending;
+/// - applied versions missing from the embedded set are pending only
+///   for the one valid legacy `0001`–`0004` squash case (authentic
+///   metadata and the current schema present); any other unknown
+///   version (e.g. a future `0007`) or failed legacy validation is
+///   [`Error::MigrationHistoryNotCurrent`], returned here so the caller
+///   fails *before* taking (and rotating) any backup;
+/// - otherwise an embedded migration that is not yet applied is
+///   pending.
+///
+/// The caller additionally gates on the file having pre-existed
+/// non-empty, so fresh databases never trigger a backup. A database
+/// with application tables but no migration history is rejected by
+/// [`applied_migrations`] before any backup is considered.
 async fn migration_work_pending(pool: &SqlitePool) -> Result<bool, Error> {
     let migrator = sqlx::migrate!("./migrations");
     let applied = applied_migrations(pool).await?;
     if applied.is_empty() {
         return Ok(true);
     }
-    if applied
-        .iter()
-        .any(|migration| !migrator.version_exists(migration.version))
-    {
-        return Ok(true);
-    }
     let applied_versions: Vec<i64> = applied.iter().map(|migration| migration.version).collect();
+    let has_missing_version = applied_versions
+        .iter()
+        .any(|version| !migrator.version_exists(*version));
+    if has_missing_version {
+        if legacy_history_is_valid(pool, &applied_versions, &applied).await? {
+            return Ok(true);
+        }
+        return Err(Error::MigrationHistoryNotCurrent);
+    }
     Ok(migrator
         .iter()
         .any(|migration| !applied_versions.contains(&migration.version)))
+}
+
+/// The final backup file name for `attempt` (0 = unsuffixed, then
+/// `-1`, `-2`, ... within the same second).
+fn backup_target_name(name: &str, stamp: &str, attempt: u32) -> String {
+    if attempt == 0 {
+        format!("{name}-{stamp}.db")
+    } else {
+        format!("{name}-{stamp}-{attempt}.db")
+    }
+}
+
+/// The unique temporary file name a `VACUUM INTO` snapshot is written
+/// to before it is linked into its final name.
+fn backup_temp_name(name: &str, pid: u32, seq: u64) -> String {
+    format!(".tmp-{name}-{pid}-{seq}.db")
+}
+
+/// Sequence for [`backup_temp_name`]: unique per call in this process;
+/// the pid distinguishes concurrent processes.
+static BACKUP_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Moves the completed temporary snapshot `temp` into its final
+/// timestamped name in `backups` without ever clobbering an existing
+/// backup: `hard_link` fails with `AlreadyExists` instead of
+/// overwriting, and the next `-<n>` suffix is tried. The temporary
+/// file is removed on every outcome (success, exhaustion, or error),
+/// and only that unique temp file is ever removed here.
+fn move_temp_backup_to_target(
+    temp: &Path,
+    backups: &Path,
+    name: &str,
+    stamp: &str,
+) -> Result<(), Error> {
+    for attempt in 0..BACKUP_NAME_ATTEMPTS {
+        let target = backups.join(backup_target_name(name, stamp, attempt));
+        match std::fs::hard_link(temp, &target) {
+            Ok(()) => {
+                std::fs::remove_file(temp)?;
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                let _removed = std::fs::remove_file(temp);
+                return Err(Error::Io(err));
+            }
+        }
+    }
+    let _removed = std::fs::remove_file(temp);
+    Err(Error::Io(std::io::Error::other(
+        "exhausted backup file name attempts",
+    )))
 }
 
 /// Snapshots the open database to
 /// `<db-parent>/backups/<db-name>-<yyyymmdd-hhmmss>.db` (UTC) via
 /// `VACUUM INTO`, before migrations run. `VACUUM INTO` produces a
 /// complete, self-contained, WAL-consistent database file including
-/// all committed WAL frames, and requires a non-existing target; when
-/// the timestamped name is already taken (two backups within the same
-/// second), a `-<n>` suffix is appended so neither backup fails nor
-/// clobbers the other. After writing a backup, only the newest
-/// [`BACKUPS_TO_KEEP`] backups of this database are kept; older ones are
-/// deleted (the timestamped names sort chronologically).
+/// all committed WAL frames, and requires a non-existing target.
+///
+/// The snapshot is first written to a unique temporary file in the
+/// backups directory (cleaned up on error, and only that file), then
+/// atomically hard-linked into the final timestamped name (see
+/// [`move_temp_backup_to_target`]), so two concurrent writers in the
+/// same second never clobber or delete each other's backup. After
+/// writing a backup, only the newest [`BACKUPS_TO_KEEP`] backups of
+/// this database are kept; older ones are deleted (see
+/// [`prune_backups`] for the chronological ordering).
 async fn backup_before_migration(pool: &SqlitePool, path: &Path) -> Result<(), Error> {
-    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+    let parent = parent_dir(path);
+    let Some(file_name) = path.file_name() else {
         return Ok(());
     };
-    let Some(name) = path.file_name() else {
-        return Ok(());
+    let Some(name) = file_name.to_str() else {
+        return Err(Error::Io(std::io::Error::other(
+            "database file name is not valid UTF-8",
+        )));
     };
-    let name = name.to_string_lossy();
     let backups = parent.join("backups");
     std::fs::create_dir_all(&backups)?;
     let stamp = OffsetDateTime::now_utc()
         .format(BACKUP_TIMESTAMP_FORMAT)
         .map_err(|err| Error::Io(std::io::Error::other(err)))?;
-    for attempt in 0..BACKUP_NAME_ATTEMPTS {
-        let target = if attempt == 0 {
-            backups.join(format!("{name}-{stamp}.db"))
-        } else {
-            backups.join(format!("{name}-{stamp}-{attempt}.db"))
-        };
-        if target.exists() {
-            continue;
-        }
-        let target_name = target.to_string_lossy().into_owned();
-        match sqlx::query("VACUUM INTO ?")
-            .bind(target_name)
-            .execute(pool)
-            .await
-        {
-            Ok(_) => return prune_backups(&backups, &name),
-            Err(err) => {
-                // Remove any partial snapshot so a failed backup never
-                // leaves a truncated database behind, then surface the
-                // error. Same-second name collisions never reach this
-                // branch: the `exists` check above picks the next name.
-                let _removed = std::fs::remove_file(&target);
-                return Err(Error::Sqlx(err));
-            }
+    // Pick a temporary name this process has not used and no other
+    // process owns (pid + sequence).
+    let mut temp: Option<std::path::PathBuf> = None;
+    for _ in 0..BACKUP_NAME_ATTEMPTS {
+        let seq = BACKUP_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = backups.join(backup_temp_name(name, std::process::id(), seq));
+        if !candidate.exists() {
+            temp = Some(candidate);
+            break;
         }
     }
-    Err(Error::Io(std::io::Error::other(
-        "exhausted backup file name attempts",
-    )))
+    let Some(temp) = temp else {
+        return Err(Error::Io(std::io::Error::other(
+            "exhausted backup temp file name attempts",
+        )));
+    };
+    let Some(temp_name) = temp.to_str() else {
+        return Err(Error::Io(std::io::Error::other(
+            "backup path is not valid UTF-8",
+        )));
+    };
+    if let Err(err) = sqlx::query("VACUUM INTO ?")
+        .bind(temp_name)
+        .execute(pool)
+        .await
+    {
+        // Remove only our unique temp file (and any partial snapshot in
+        // it) so a failed backup never leaves a truncated database
+        // behind, then surface the error.
+        let _removed = std::fs::remove_file(&temp);
+        return Err(Error::Sqlx(err));
+    }
+    move_temp_backup_to_target(&temp, &backups, name, &stamp)?;
+    prune_backups(&backups, name)
 }
 
 /// How many candidate file names `VACUUM INTO` may try when the plain
@@ -1973,13 +2079,48 @@ const BACKUP_NAME_ATTEMPTS: u32 = 100;
 /// How many pre-migration backups of a database are kept.
 const BACKUPS_TO_KEEP: usize = 10;
 
+/// Length of a backup timestamp (`yyyymmdd-hhmmss`).
+const BACKUP_STAMP_LEN: usize = 15;
+
+/// Chronological sort key `(timestamp, suffix)` for a backup file name
+/// of `name`: the unsuffixed `<name>-<stamp>.db` is suffix 0, then
+/// `-1`, `-2`, ..., `-10` in creation order within the same second.
+/// (A plain lexical sort would order `-10` before `-2` and every
+/// suffixed name before the unsuffixed one.) Names that do not carry a
+/// `<stamp>-<digits>` suffix sort by their whole stem with suffix 0.
+fn backup_sort_key(name: &str, file_name: &str) -> (String, u32) {
+    let Some(body) = file_name
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('-'))
+    else {
+        return (file_name.to_owned(), 0);
+    };
+    let stem = if body.len() >= 3
+        && body
+            .get(body.len() - 3..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".db"))
+    {
+        &body[..body.len() - 3]
+    } else {
+        body
+    };
+    if let Some((timestamp, suffix)) = stem.rsplit_once('-')
+        && timestamp.len() == BACKUP_STAMP_LEN
+        && let Ok(suffix) = suffix.parse::<u32>()
+    {
+        return (timestamp.to_owned(), suffix);
+    }
+    (stem.to_owned(), 0)
+}
+
 /// Deletes all but the newest [`BACKUPS_TO_KEEP`] backups of `name` in
 /// `backups`. Only files named `<name>-<stamp>.db` (as written by
-/// [`backup_before_migration`]) are touched; the timestamped names sort
-/// chronologically, so a plain name sort finds the oldest.
+/// [`backup_before_migration`]) are touched; they are ordered by
+/// [`backup_sort_key`] (timestamp, then numeric suffix), so the oldest
+/// by creation in the same second is pruned first.
 fn prune_backups(backups: &Path, name: &str) -> Result<(), Error> {
     let prefix = format!("{name}-");
-    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(backups)?
+    let mut files: Vec<(String, u32, std::path::PathBuf)> = std::fs::read_dir(backups)?
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .map(|entry| entry.path())
@@ -1991,13 +2132,18 @@ fn prune_backups(backups: &Path, name: &str) -> Result<(), Error> {
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("db"))
             })
         })
+        .filter_map(|path| {
+            let file_name = path.file_name().and_then(|n| n.to_str())?;
+            let (timestamp, suffix) = backup_sort_key(name, file_name);
+            Some((timestamp, suffix, path))
+        })
         .collect();
     files.sort();
     for old in files
         .iter()
         .take(files.len().saturating_sub(BACKUPS_TO_KEEP))
     {
-        std::fs::remove_file(old)?;
+        std::fs::remove_file(&old.2)?;
     }
     Ok(())
 }
